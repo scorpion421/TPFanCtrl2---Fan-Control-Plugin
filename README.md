@@ -49,7 +49,18 @@ A high-performance, crash-free plugin for [Rem0o/FanControl](https://github.com/
    C:\Program Files (x86)\FanControl\Plugins\
    ```
 3. Start FanControl as Administrator.
-4. All ThinkPad sensors and control cards will appear automatically on your dashboard.
+4. All ThinkPad sensors and control cards will appear on your dashboard.
+
+### Dual-Fan Setup and Unhiding Cards in FanControl
+On dual-fan ThinkPads (such as P15, P53, Z16, etc.), the plugin provides three separate control cards:
+- **ThinkPad Fan Control (Master)**: Synchronously controls both CPU and GPU fans.
+- **ThinkPad Fan 1 (CPU)**: Controls the CPU fan individually.
+- **ThinkPad Fan 2 (GPU)**: Controls the GPU fan individually.
+
+**Note on Hidden Cards**: By default, FanControl may place newly detected individual fan cards (`Fan 1` and `Fan 2`) into the hidden cards view. To display them:
+1. Click the three-dots menu (`...`) in the top-right corner of FanControl.
+2. Select **"Show hidden cards"**.
+3. Click the eye / unhide icon on **ThinkPad Fan 1 (CPU)** and **ThinkPad Fan 2 (GPU)** to keep them permanently visible on your dashboard.
 
 ### Building the Plugin
 ```powershell
