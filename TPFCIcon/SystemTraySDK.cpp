@@ -121,13 +121,7 @@ void CSystemTray::Initialise()
 	m_hTargetWnd = NULL;
 	m_uCreationFlags = 0;
 
-#ifdef SYSTEMTRAY_USEW2K
-    OSVERSIONINFO os = { sizeof(os) };
-    GetVersionEx(&os);
-    m_bWin2K = ( VER_PLATFORM_WIN32_NT == os.dwPlatformId && os.dwMajorVersion >= 5 );
-#else
-    m_bWin2K = FALSE;
-#endif
+	m_bWin2K = TRUE;
 }
 
 ATOM CSystemTray::RegisterClass(HINSTANCE hInstance)
@@ -164,20 +158,8 @@ BOOL CSystemTray::Create(
 						 DWORD dwBalloonIcon /*=NIIF_NONE*/,
 						 UINT uBalloonTimeout /*=10*/
 						)
-
-
 {
-#ifdef _WIN32_WCE
     m_bEnabled = TRUE;
-#else
-    // this is only for Windows 95 (or higher)
-    m_bEnabled = (GetVersion() & 0xff) >= 4;
-    if (!m_bEnabled) 
-    {
-        ASSERT(FALSE);
-        return FALSE;
-    }
-#endif
    
     m_nMaxTooltipLength = _countof(m_tnd.szTip);
     

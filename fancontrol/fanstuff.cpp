@@ -369,13 +369,27 @@ FANCONTROL::SmartControl(void) {
 
 		if (this->MaxTemp < this->SmartLevels[this->LastSmartLevel].temp) {
 			if (this->MaxTemp > newLevel.temp - newLevel.hystDown)
-				return; // cooling
+				return; // cooling threshold not yet reached
 		}
 		else {
 			if (this->MaxTemp < newLevel.temp + newLevel.hystUp)
-				return; // rising 
+				return; // rising threshold not yet reached
 		}
 
+		// Cooldown hold filter: prevent rapid down-cycling
+		bool isRampingDown = (newfanctrl < this->State.FanCtrl);
+		if (isRampingDown && this->CooldownDelaySec > 0) {
+			DWORD currentTick = GetTickCount();
+			if (m_lastRampDownTick == 0) {
+				m_lastRampDownTick = currentTick;
+				return; // hold speed for cooldown duration
+			}
+			if ((currentTick - m_lastRampDownTick) < (DWORD)(this->CooldownDelaySec * 1000)) {
+				return; // still within cooldown dwell window
+			}
+		}
+
+		m_lastRampDownTick = 0;
 		this->LastSmartLevel = levelIndex; 
 		this->SetFan("Smart", newfanctrl);
 	}
@@ -399,9 +413,9 @@ FANCONTROL::SetFan(const char* source, int fanctrl, bool final) {
 	this->CurrentDateTimeLocalized(datebuf, sizeof(datebuf));
 
 	sprintf_s(obuf + strlen(obuf), sizeof(obuf) - strlen(obuf), "%s: Set fan control to 0x%02x, ", source, fanctrl);
-	if (this->IndSmartLevel == 1 && this->SmartLevels2[0].temp2 != 0 && source == "Smart")
+	if (this->IndSmartLevel == 1 && this->SmartLevels2[0].temp2 != 0 && strcmp(source, "Smart") == 0)
 		sprintf_s(obuf + strlen(obuf), sizeof(obuf) - strlen(obuf), "Mode 2, ");
-	if (this->IndSmartLevel == 0 && this->SmartLevels2[0].temp2 != 0 && source == "Smart")
+	if (this->IndSmartLevel == 0 && this->SmartLevels2[0].temp2 != 0 && strcmp(source, "Smart") == 0)
 		sprintf_s(obuf + strlen(obuf), sizeof(obuf) - strlen(obuf), "Mode 1, ");
 	sprintf_s(obuf + strlen(obuf), sizeof(obuf) - strlen(obuf), "Result: ");
 

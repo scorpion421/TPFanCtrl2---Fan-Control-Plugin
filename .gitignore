@@ -1,5 +1,11 @@
-# Prerequisites
-*.d
+# Visual Studio & .NET Build Artifacts
+[Bb]in/
+[Oo]bj/
+*.vs/
+*.VC.db
+*.vcxproj.user
+*Debug/
+*Release/
 
 # Compiled Object files
 *.slo
@@ -11,31 +17,20 @@
 *.gch
 *.pch
 
-# Compiled Dynamic libraries
+# Compiled Dynamic libraries (except referenced libs)
 *.so
 *.dylib
 *.dll
+!FanControl.ThinkPad/lib/FanControl.Plugins.dll
 
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
+# Compiled Static libraries (except TVicPort)
 *.lai
 *.la
 *.a
 *.lib
+!fancontrol/TVicPort.lib
 
 # Executables
 *.exe
 *.out
 *.app
-
-# Visual Studio Settings
-*.vs/
-*.VC.db
-*.vcxproj.user
-
-## Debugging folder
-*Debug/
-*release/

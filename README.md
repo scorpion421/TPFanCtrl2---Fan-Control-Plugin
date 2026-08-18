@@ -1,6 +1,25 @@
 # TPFanCtrl2 <img src="https://raw.githubusercontent.com/Shuzhengz/TPFanCtrl2/main/fancontrol/res/app.ico" alt = "App Icon" width = "30"/>
 
-ThinkPad Fan Control 2, a fan control utility for ThinkPad users running Windows 10/11
+ThinkPad Fan Control 2, a fan control utility and **Rem0o/FanControl plugin** for ThinkPad users running Windows 10/11.
+
+---
+
+## 🚀 FanControl.ThinkPad Plugin (Rem0o/FanControl)
+
+We now include a modern, high-performance plugin for **[Rem0o/FanControl](https://github.com/Rem0o/FanControl.Releases)**!
+
+- **Full EC Temperature Sensors**: Live CPU, GPU, APS, CRD, Battery, BUS, PCI, Power readings.
+- **Dual-Fan & Single-Fan RPM Monitoring**: Real-time RPM readout for CPU and GPU fans.
+- **Precision Fan Curve Control**: Control Master Fan, Fan 1, or Fan 2 directly from FanControl's curve editor with automated EC hardware level mapping (0%–100% -> Levels 0–7).
+- **Windows 11 Kernel-Safe**: Direct integration with **PawnIO** (`LpcACPIEC`), eliminating legacy driver BSODs and fully compatible with Windows 11 Kernel-Mode Heap Protection & HVCI.
+- **Multi-Targeting**: Binaries available for **.NET 10.0** (`net10.0-windows`), **.NET 8.0** (`net8.0-windows`), and **.NET 4.8** (`net48`).
+
+### Quick Installation:
+1. Download `FanControl.ThinkPad-net10.zip` (or `net8` / `net48`) from [Releases](../../releases).
+2. Extract and copy `FanControl.ThinkPad.dll` into the `Plugins/` folder inside your FanControl installation directory (`C:\Program Files (x86)\FanControl\Plugins\`).
+3. Start FanControl as Administrator. All ThinkPad sensors and fan controls will appear in your dashboard!
+
+---
 
 ## About
 

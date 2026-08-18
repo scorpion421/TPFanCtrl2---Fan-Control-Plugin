@@ -88,7 +88,7 @@
     </ResourceCompile>
     <Link>
       <AdditionalDependencies>comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <OutputFile>.\Release/TPFanControl.exe</OutputFile>
+      <OutputFile>.\Release/fancontrol.exe</OutputFile>
       <SuppressStartupBanner>true</SuppressStartupBanner>
       <ProgramDatabaseFile>.\Release/fancontrol.pdb</ProgramDatabaseFile>
       <SubSystem>Windows</SubSystem>
@@ -101,7 +101,12 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <TargetMachine>MachineX86</TargetMachine>
       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
+      <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
+    <Manifest>
+      <AdditionalManifestFiles>res\xp-manifest.txt;%(AdditionalManifestFiles)</AdditionalManifestFiles>
+      <EnableDpiAwareness>PerMonitorHighDPI</EnableDpiAwareness>
+    </Manifest>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <Midl>
@@ -140,11 +145,21 @@
       <SubSystem>Windows</SubSystem>
       <TargetMachine>MachineX86</TargetMachine>
       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
+      <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
+    <Manifest>
+      <AdditionalManifestFiles>res\xp-manifest.txt;%(AdditionalManifestFiles)</AdditionalManifestFiles>
+      <EnableDpiAwareness>PerMonitorHighDPI</EnableDpiAwareness>
+    </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="approot.cpp" />
     <ClCompile Include="dynamicicon.cpp" />
+    <ClCompile Include="driver_manager.cpp" />
+    <ClCompile Include="mock_ec_driver.cpp" />
+    <ClCompile Include="tvicport_driver.cpp" />
+    <ClCompile Include="sys_info.cpp" />
+    <ClCompile Include="task_scheduler.cpp" />
     <ClCompile Include="fancontrol.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Use</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Use</PrecompiledHeader>
@@ -174,6 +189,12 @@
     <ClInclude Include="afxres.h" />
     <ClInclude Include="approot.h" />
     <ClInclude Include="dynamicicon.h" />
+    <ClInclude Include="driver_manager.h" />
+    <ClInclude Include="iec_driver.h" />
+    <ClInclude Include="mock_ec_driver.h" />
+    <ClInclude Include="tvicport_driver.h" />
+    <ClInclude Include="sys_info.h" />
+    <ClInclude Include="task_scheduler.h" />
     <ClInclude Include="fancontrol.h" />
     <ClInclude Include="res\resource.h" />
     <ClInclude Include="SystemTraySDK.h" />

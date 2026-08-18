@@ -1,0 +1,717 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading;
+using FanControl.Plugins;
+
+namespace FanControl.ThinkPad
+{
+    public static class ThinkPadLogger
+    {
+        private static readonly object _lock = new object();
+        private static string _logPath;
+
+        static ThinkPadLogger()
+        {
+            try
+            {
+                _logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "thinkpad_plugin.log");
+            }
+            catch
+            {
+                _logPath = "thinkpad_plugin.log";
+            }
+        }
+
+        public static void Log(string message, IPluginLogger pluginLogger = null)
+        {
+            pluginLogger?.Log(message);
+            try
+            {
+                lock (_lock)
+                {
+                    File.AppendAllText(_logPath,
+                        $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}");
+                }
+            }
+            catch { }
+        }
+    }
+
+    public enum PortDriverType
+    {
+        None,
+        PawnIoAcpiEc,
+        PawnIoLpcIo,
+        DirectKernelDevice,
+        ReflectedDriver,
+        Mock
+    }
+
+    public class ThinkPadSnapshot
+    {
+        public byte FanCtrl { get; set; } = 0x80;
+        public int Fan1Rpm { get; set; }
+        public int Fan2Rpm { get; set; }
+        public byte[] Temps { get; set; } = new byte[256];
+        public bool IsValid { get; set; }
+    }
+
+    /// <summary>
+    /// ThinkPad Embedded Controller access via LibreHardwareMonitor / PawnIO and raw port I/O.
+    /// </summary>
+    public class ThinkPadEC : IDisposable
+    {
+        public const string VERSION = "3.2.0";
+
+        // EC port pairs
+        public const ushort EC_TYPE1_CTRL = 0x1604;
+        public const ushort EC_TYPE1_DATA = 0x1600;
+        public const ushort EC_TYPE2_CTRL = 0x66;
+        public const ushort EC_TYPE2_DATA = 0x62;
+
+        // EC status flags
+        private const byte EC_FLAG_OBF = 0x01;
+        private const byte EC_FLAG_IBF = 0x02;
+
+        // EC commands
+        private const byte EC_CMD_READ  = 0x80;
+        private const byte EC_CMD_WRITE = 0x81;
+
+        // EC register offsets
+        public const byte EC_FAN_CTRL     = 0x2F;
+        public const byte EC_FAN_SWITCH   = 0x31;
+        public const byte EC_FAN_RPM_LO   = 0x84;
+        public const byte EC_FAN_RPM_HI   = 0x85;
+        public const byte EC_TEMP_BASE    = 0x78;
+        public const byte EC_TEMP_EXT     = 0xC0;
+
+        public const byte FAN_SELECT_CPU  = 0x00;
+        public const byte FAN_SELECT_GPU  = 0x01;
+        public const byte FAN_AUTO        = 0x80;
+
+        // Active port pair (detected at init)
+        private ushort _ctrlPort = EC_TYPE1_CTRL;
+        private ushort _dataPort = EC_TYPE1_DATA;
+
+        // Active Port I/O delegates
+        private Func<ushort, byte> _readPortFunc;
+        private Action<ushort, byte> _writePortFunc;
+        private IDisposable _pawnIoDisposable;
+
+        private Mutex _ecMutex;
+        private readonly IPluginLogger _logger;
+        private PortDriverType _driverType = PortDriverType.None;
+        private string _driverDetails = "";
+
+        public ThinkPadSnapshot Snapshot { get; } = new ThinkPadSnapshot();
+        public bool IsDriverAvailable => _driverType != PortDriverType.None && _driverType != PortDriverType.Mock;
+        public bool IsMockMode => _driverType == PortDriverType.Mock || _driverType == PortDriverType.None;
+        public PortDriverType DriverType => _driverType;
+        public string DriverDetails => _driverDetails;
+
+        public ThinkPadEC(IPluginLogger logger = null)
+        {
+            _logger = logger;
+            try { _ecMutex = new Mutex(false, "Global\\Access_Thinkpad_EC"); }
+            catch { _ecMutex = new Mutex(false, "Access_Thinkpad_EC"); }
+        }
+
+        public static bool IsThinkPadHardware()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"HARDWARE\DESCRIPTION\System\BIOS"))
+                {
+                    if (key == null) return false;
+                    string vendor = key.GetValue("SystemManufacturer") as string ?? "";
+                    string family = key.GetValue("SystemFamily") as string ?? "";
+                    string product = key.GetValue("SystemProductName") as string ?? "";
+
+                    bool lenovo = vendor.IndexOf("LENOVO", StringComparison.OrdinalIgnoreCase) >= 0
+                               || vendor.IndexOf("IBM", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!lenovo) return false;
+
+                    return family.IndexOf("ThinkPad", StringComparison.OrdinalIgnoreCase) >= 0
+                        || product.IndexOf("ThinkPad", StringComparison.OrdinalIgnoreCase) >= 0
+                        || lenovo;
+                }
+            }
+            catch { return false; }
+        }
+
+        // ================================================================
+        //  DRIVER INITIALIZATION — Called during Load() phase
+        // ================================================================
+
+        public void InitDriver()
+        {
+            ThinkPadLogger.Log($"=== ThinkPad EC v{VERSION} — InitDriver() ===", _logger);
+            ThinkPadLogger.Log($"Admin: {CheckIsAdmin()}, 64-bit: {Environment.Is64BitProcess}", _logger);
+
+            // Strategy 1: PawnIO directly with LpcACPIEC.bin (Raw port I/O with 16-bit addressing)
+            if (TryInitPawnIoAcpiEc())
+            {
+                DetectPortPair();
+                if (ValidateEcAccess())
+                {
+                    ThinkPadLogger.Log($"[SUCCESS] Connected via PawnIO ACPI EC ({_driverDetails})", _logger);
+                    return;
+                }
+            }
+
+            // Strategy 2: LibreHardwareMonitor LpcIo
+            if (TryInitPawnIoLpcIo())
+            {
+                DetectPortPair();
+                if (ValidateEcAccess())
+                {
+                    ThinkPadLogger.Log($"[SUCCESS] Connected via PawnIO LpcIo ({_driverDetails})", _logger);
+                    return;
+                }
+            }
+
+            // Strategy 3: Generic Assembly Reflection
+            if (TryReflectGeneralDriver())
+            {
+                DetectPortPair();
+                if (ValidateEcAccess())
+                {
+                    ThinkPadLogger.Log($"[SUCCESS] Connected via Reflected Driver ({_driverDetails})", _logger);
+                    return;
+                }
+            }
+
+            // Fallback: Mock mode
+            _driverType = PortDriverType.Mock;
+            ThinkPadLogger.Log("*** ALL HARDWARE DRIVER STRATEGIES FAILED — Running in Mock Mode ***", _logger);
+        }
+
+        // ----------------------------------------------------------------
+        //  Strategy 1: Direct PawnIO + LpcACPIEC.bin
+        // ----------------------------------------------------------------
+
+        private bool TryInitPawnIoAcpiEc()
+        {
+            try
+            {
+                var assemblies = GetAvailableAssemblies();
+                foreach (var asm in assemblies)
+                {
+                    var pawnIoType = asm.GetType("LibreHardwareMonitor.PawnIo.PawnIo");
+                    if (pawnIoType == null) continue;
+
+                    var loadM = pawnIoType.GetMethod("LoadModuleFromResource", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    if (loadM == null) continue;
+
+                    object pawnIo = null;
+                    string[] binNames = {
+                        "LibreHardwareMonitor.Resources.PawnIo.LpcACPIEC.bin",
+                        "LibreHardwareMonitor.Resources.PawnIo.LpcIO.bin",
+                        "LibreHardwareMonitor.Resources.PawnIo.LpcCrOSEC.bin"
+                    };
+
+                    foreach (var binName in binNames)
+                    {
+                        try
+                        {
+                            pawnIo = loadM.Invoke(null, new object[] { asm, binName });
+                            if (pawnIo != null)
+                            {
+                                var isLoadedProp = pawnIoType.GetProperty("IsLoaded", BindingFlags.Public | BindingFlags.Instance);
+                                bool isLoaded = (bool)(isLoadedProp?.GetValue(pawnIo) ?? false);
+                                ThinkPadLogger.Log($"[PAWNIO] Loaded {binName}: IsLoaded={isLoaded}", _logger);
+                                if (isLoaded) break;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            ThinkPadLogger.Log($"[PAWNIO] Failed {binName}: {ex.InnerException?.Message ?? ex.Message}", _logger);
+                        }
+                    }
+
+                    if (pawnIo == null) continue;
+
+                    var executeM = pawnIoType.GetMethod("Execute", new[] { typeof(string), typeof(long[]), typeof(int) });
+                    if (executeM == null) continue;
+
+                    // Bind delegates to PawnIO Execute
+                    _readPortFunc = (ushort port) =>
+                    {
+                        try
+                        {
+                            long[] args = new long[] { (long)port };
+                            var res = (long[])executeM.Invoke(pawnIo, new object[] { "ioctl_pio_read", args, 1 });
+                            if (res != null && res.Length > 0) return (byte)res[0];
+
+                            // Try fallback function names
+                            res = (long[])executeM.Invoke(pawnIo, new object[] { "ioctl_pio_inb", args, 1 });
+                            if (res != null && res.Length > 0) return (byte)res[0];
+                            return 0xFF;
+                        }
+                        catch { return 0xFF; }
+                    };
+
+                    _writePortFunc = (ushort port, byte val) =>
+                    {
+                        try
+                        {
+                            long[] args = new long[] { (long)port, (long)val };
+                            executeM.Invoke(pawnIo, new object[] { "ioctl_pio_write", args, 0 });
+                        }
+                        catch
+                        {
+                            try
+                            {
+                                long[] args = new long[] { (long)port, (long)val };
+                                executeM.Invoke(pawnIo, new object[] { "ioctl_pio_outb", args, 0 });
+                            }
+                            catch { }
+                        }
+                    };
+
+                    _pawnIoDisposable = pawnIo as IDisposable;
+                    _driverType = PortDriverType.PawnIoAcpiEc;
+                    _driverDetails = $"PawnIO + LpcACPIEC in {asm.GetName().Name}";
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                ThinkPadLogger.Log($"[PAWNIO] TryInitPawnIoAcpiEc error: {ex.Message}", _logger);
+            }
+            return false;
+        }
+
+        // ----------------------------------------------------------------
+        //  Strategy 2: LibreHardwareMonitor PawnIO (LpcIo)
+        // ----------------------------------------------------------------
+
+        private bool TryInitPawnIoLpcIo()
+        {
+            try
+            {
+                var assemblies = GetAvailableAssemblies();
+                foreach (var asm in assemblies)
+                {
+                    var lpcIoType = asm.GetType("LibreHardwareMonitor.PawnIo.LpcIo");
+                    if (lpcIoType == null) continue;
+
+                    object instance = null;
+                    try { instance = Activator.CreateInstance(lpcIoType); } catch { }
+                    if (instance == null) continue;
+
+                    var readM = lpcIoType.GetMethod("ReadPort", new[] { typeof(ushort) });
+                    var writeM = lpcIoType.GetMethod("WritePort", new[] { typeof(ushort), typeof(byte) });
+
+                    if (readM == null || writeM == null) continue;
+
+                    _readPortFunc = (ushort port) =>
+                    {
+                        try { return (byte)readM.Invoke(instance, new object[] { port }); }
+                        catch { return 0xFF; }
+                    };
+
+                    _writePortFunc = (ushort port, byte val) =>
+                    {
+                        try { writeM.Invoke(instance, new object[] { port, val }); }
+                        catch { }
+                    };
+
+                    _pawnIoDisposable = instance as IDisposable;
+                    _driverType = PortDriverType.PawnIoLpcIo;
+                    _driverDetails = $"LibreHardwareMonitor.PawnIo.LpcIo in {asm.GetName().Name}";
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                ThinkPadLogger.Log($"[PAWNIO] LpcIo init error: {ex.Message}", _logger);
+            }
+            return false;
+        }
+
+        // ----------------------------------------------------------------
+        //  Strategy 3: Generic Assembly Reflection
+        // ----------------------------------------------------------------
+
+        private bool TryReflectGeneralDriver()
+        {
+            var assemblies = GetAvailableAssemblies();
+            foreach (var asm in assemblies)
+            {
+                Type[] types = null;
+                try { types = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException rtle) { types = rtle.Types; }
+                catch { continue; }
+                if (types == null) continue;
+
+                foreach (var t in types)
+                {
+                    if (t == null) continue;
+                    string tName = t.Name;
+
+                    if (t.Assembly.GetName().Name.Contains("NDD")) continue;
+
+                    try
+                    {
+                        MethodInfo readM = null, writeM = null;
+                        foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic
+                            | BindingFlags.Static | BindingFlags.Instance))
+                        {
+                            if (IsPortReadMethod(m))  readM = m;
+                            if (IsPortWriteMethod(m)) writeM = m;
+                        }
+
+                        if (readM == null || writeM == null) continue;
+
+                        var rPType = readM.GetParameters()[0].ParameterType;
+                        var wPType = writeM.GetParameters()[0].ParameterType;
+                        if (!IsPrimitivePortType(rPType) || !IsPrimitivePortType(wPType)) continue;
+
+                        object instance = null;
+                        if (!readM.IsStatic || !writeM.IsStatic)
+                        {
+                            instance = CreateOrFindInstance(t);
+                            if (instance == null) continue;
+                        }
+
+                        var rPt = rPType;
+                        var wPt1 = wPType;
+                        var wPt2 = writeM.GetParameters()[1].ParameterType;
+                        object rInst = readM.IsStatic ? null : instance;
+                        object wInst = writeM.IsStatic ? null : instance;
+
+                        _readPortFunc = (ushort port) =>
+                        {
+                            try
+                            {
+                                object res = readM.Invoke(rInst, new[] { Convert.ChangeType(port, rPt) });
+                                return Convert.ToByte(res);
+                            }
+                            catch { return 0xFF; }
+                        };
+
+                        _writePortFunc = (ushort port, byte val) =>
+                        {
+                            try
+                            {
+                                writeM.Invoke(wInst, new[] {
+                                    Convert.ChangeType(port, wPt1),
+                                    Convert.ChangeType(val, wPt2)
+                                });
+                            }
+                            catch { }
+                        };
+
+                        _driverType = PortDriverType.ReflectedDriver;
+                        _driverDetails = $"{t.FullName} in {asm.GetName().Name}";
+                        return true;
+                    }
+                    catch { }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsPrimitivePortType(Type t)
+        {
+            return t == typeof(ushort) || t == typeof(uint) || t == typeof(int)
+                || t == typeof(short) || t == typeof(ulong) || t == typeof(long);
+        }
+
+        private static bool IsPortReadMethod(MethodInfo m)
+        {
+            if (m.GetParameters().Length != 1) return false;
+            string n = m.Name;
+            return n.Equals("ReadPort", StringComparison.OrdinalIgnoreCase)
+                || n.Equals("ReadIoPort", StringComparison.OrdinalIgnoreCase)
+                || n.Equals("ReadIoPortByte", StringComparison.OrdinalIgnoreCase)
+                || n.Equals("DlPortReadPortUchar", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsPortWriteMethod(MethodInfo m)
+        {
+            if (m.GetParameters().Length != 2) return false;
+            string n = m.Name;
+            return n.Equals("WritePort", StringComparison.OrdinalIgnoreCase)
+                || n.Equals("WriteIoPort", StringComparison.OrdinalIgnoreCase)
+                || n.Equals("WriteIoPortByte", StringComparison.OrdinalIgnoreCase)
+                || n.Equals("DlPortWritePortUchar", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static object CreateOrFindInstance(Type t)
+        {
+            try { return Activator.CreateInstance(t); } catch { }
+
+            foreach (var name in new[] { "Instance", "Default", "Current" })
+            {
+                var prop = t.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (prop != null) try { return prop.GetValue(null); } catch { }
+
+                var field = t.GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (field != null) try { return field.GetValue(null); } catch { }
+            }
+            return null;
+        }
+
+        private List<Assembly> GetAvailableAssemblies()
+        {
+            var list = new List<Assembly>(AppDomain.CurrentDomain.GetAssemblies());
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            foreach (var dll in Directory.GetFiles(baseDir, "*.dll", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+#if NETCOREAPP || NET8_0_OR_GREATER
+                    var a = System.Runtime.Loader.AssemblyLoadContext.Default.LoadFromAssemblyPath(dll);
+#else
+                    var a = Assembly.LoadFrom(dll);
+#endif
+                    if (a != null && !list.Contains(a)) list.Add(a);
+                }
+                catch { }
+            }
+            return list;
+        }
+
+        // ================================================================
+        //  PORT I/O & EC PROTOCOL
+        // ================================================================
+
+        private byte ReadPort(ushort port)
+        {
+            if (_readPortFunc != null) return _readPortFunc(port);
+            return 0xFF;
+        }
+
+        private void WritePort(ushort port, byte value)
+        {
+            _writePortFunc?.Invoke(port, value);
+        }
+
+        private void DetectPortPair()
+        {
+            // Try Type 1 first (0x1604/0x1600) — ThinkPad P15, T, X, W series
+            _ctrlPort = EC_TYPE1_CTRL;
+            _dataPort = EC_TYPE1_DATA;
+            if (ValidateEcAccess())
+            {
+                ThinkPadLogger.Log($"[PORTS] Using Type 1 (0x1604/0x1600)", _logger);
+                return;
+            }
+
+            // Try Type 2 (0x66/0x62) — older models
+            _ctrlPort = EC_TYPE2_CTRL;
+            _dataPort = EC_TYPE2_DATA;
+            if (ValidateEcAccess())
+            {
+                ThinkPadLogger.Log($"[PORTS] Using Type 2 (0x66/0x62)", _logger);
+                return;
+            }
+
+            // Default to Type 1
+            _ctrlPort = EC_TYPE1_CTRL;
+            _dataPort = EC_TYPE1_DATA;
+            ThinkPadLogger.Log("[PORTS] Defaulting to Type 1 (0x1604/0x1600)", _logger);
+        }
+
+        private bool ValidateEcAccess()
+        {
+            if (EcReadByte(EC_TEMP_BASE, out byte temp) && temp > 0 && temp < 128)
+            {
+                ThinkPadLogger.Log($"[VALIDATE] EC access OK — CPU temp = {temp}°C", _logger);
+                return true;
+            }
+            return false;
+        }
+
+        private bool WaitEc(byte flags, bool desiredState = false, int timeoutMs = 1000)
+        {
+            for (int t = 0; t < timeoutMs; t += 10)
+            {
+                byte status = ReadPort(_ctrlPort);
+                bool flagState = (status & flags) != 0;
+                if (flagState == desiredState) return true;
+                Thread.Sleep(10);
+            }
+            return false;
+        }
+
+        public bool EcReadByte(byte offset, out byte value)
+        {
+            value = 0;
+            if (_readPortFunc == null) return false;
+
+            if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
+            WritePort(_ctrlPort, EC_CMD_READ);
+            if (!WaitEc(EC_FLAG_IBF)) return false;
+            WritePort(_dataPort, offset);
+            if (!WaitEc(EC_FLAG_IBF)) return false;
+            value = ReadPort(_dataPort);
+            return true;
+        }
+
+        public bool EcWriteByte(byte offset, byte data)
+        {
+            if (_writePortFunc == null) return false;
+
+            if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
+            WritePort(_ctrlPort, EC_CMD_WRITE);
+            if (!WaitEc(EC_FLAG_IBF)) return false;
+            WritePort(_dataPort, offset);
+            if (!WaitEc(EC_FLAG_IBF)) return false;
+            WritePort(_dataPort, data);
+            if (!WaitEc(EC_FLAG_IBF)) return false;
+            return true;
+        }
+
+        // ================================================================
+        //  HIGH-LEVEL: Refresh Snapshot & Control
+        // ================================================================
+
+        public bool RefreshSnapshot()
+        {
+            if (IsMockMode)
+            {
+                Snapshot.IsValid = true;
+                return true;
+            }
+
+            bool locked = false;
+            try
+            {
+                locked = _ecMutex.WaitOne(200);
+                if (!locked) return false;
+
+                // Read Fan Control Register
+                if (EcReadByte(EC_FAN_CTRL, out byte fc))
+                    Snapshot.FanCtrl = fc;
+
+                // Fan 1 RPM (CPU)
+                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
+                Thread.Sleep(5);
+                if (EcReadByte(EC_FAN_RPM_LO, out byte lo1) && EcReadByte(EC_FAN_RPM_HI, out byte hi1))
+                {
+                    int rpm = (hi1 << 8) | lo1;
+                    if (rpm == 0 || rpm > 0x1FFF)
+                    {
+                        int rpmRev = (lo1 << 8) | hi1;
+                        if (rpmRev > 0 && rpmRev <= 0x1FFF) rpm = rpmRev;
+                    }
+                    Snapshot.Fan1Rpm = (rpm > 0 && rpm <= 0x1FFF) ? rpm : 0;
+                }
+
+                // Fan 2 RPM (GPU)
+                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
+                Thread.Sleep(5);
+                if (EcReadByte(EC_FAN_RPM_LO, out byte lo2) && EcReadByte(EC_FAN_RPM_HI, out byte hi2))
+                {
+                    int rpm = (hi2 << 8) | lo2;
+                    if (rpm == 0 || rpm > 0x1FFF)
+                    {
+                        int rpmRev = (lo2 << 8) | hi2;
+                        if (rpmRev > 0 && rpmRev <= 0x1FFF) rpm = rpmRev;
+                    }
+                    Snapshot.Fan2Rpm = (rpm > 0 && rpm <= 0x1FFF) ? rpm : 0;
+                }
+
+                // Reset fan switch to CPU
+                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
+
+                // Temperatures 0x78..0x7F
+                for (byte off = 0x78; off <= 0x7F; off++)
+                    if (EcReadByte(off, out byte t)) Snapshot.Temps[off] = t;
+
+                // Temperatures 0xC0..0xC3
+                for (byte off = 0xC0; off <= 0xC3; off++)
+                    if (EcReadByte(off, out byte t)) Snapshot.Temps[off] = t;
+
+                Snapshot.IsValid = true;
+                return true;
+            }
+            catch { return false; }
+            finally { if (locked) _ecMutex.ReleaseMutex(); }
+        }
+
+        public void SetFanControl(byte fanLevel, byte fanIndex = 0)
+        {
+            if (IsMockMode)
+            {
+                Snapshot.FanCtrl = fanLevel;
+                return;
+            }
+
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                bool locked = false;
+                try
+                {
+                    locked = _ecMutex.WaitOne(1000);
+                    if (!locked) return;
+
+                    ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
+
+                    if (fanIndex == 2) // GPU only
+                    {
+                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_CTRL, fanLevel);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
+                    }
+                    else if (fanIndex == 1) // CPU only
+                    {
+                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_CTRL, fanLevel);
+                    }
+                    else // Master (both fans)
+                    {
+                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_CTRL, fanLevel);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_CTRL, fanLevel);
+                        Thread.Sleep(50);
+                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
+                    }
+
+                    Snapshot.FanCtrl = fanLevel;
+
+                    if (EcReadByte(EC_FAN_CTRL, out byte rb))
+                        ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}", _logger);
+                }
+                catch (Exception ex)
+                {
+                    ThinkPadLogger.Log($"SetFan error: {ex.Message}", _logger);
+                }
+                finally { if (locked) _ecMutex.ReleaseMutex(); }
+            });
+        }
+
+        private static bool CheckIsAdmin()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        public void Dispose()
+        {
+            try { if (IsDriverAvailable) SetFanControl(FAN_AUTO); } catch { }
+            _pawnIoDisposable?.Dispose();
+            _pawnIoDisposable = null;
+            _ecMutex?.Dispose();
+        }
+    }
+}

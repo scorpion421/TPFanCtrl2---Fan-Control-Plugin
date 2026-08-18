@@ -1,39 +1,67 @@
+// --------------------------------------------------------------
+//
+//  Thinkpad Fan Control 2
+//  Configuration, Logging and Utilities
+//
+// --------------------------------------------------------------
 
-// --------------------------------------------------------------
-//
-//  Thinkpad Fan Control
-//
-// --------------------------------------------------------------
-//
-//	This program and source code is in the public domain.
-//
-//	The author claims no copyright, copyleft, license or
-//	whatsoever for the program itself (with exception of
-//	WinIO driver).  You may use, reuse or distribute it's 
-//	binaries or source code in any desired way or form,  
-//	Useage of binaries or source shall be entirely and 
-//	without exception at your own risk. 
-// 
-// --------------------------------------------------------------
 #include "_prec.h"
 #include "tools.h"
 #include "fancontrol.h"
+#include "driver_manager.h"
+#include "sys_info.h"
 
+static void SafeExtractString(const char* src, char* dest, size_t destSize) {
+	if (!src || !dest || destSize == 0) return;
+	dest[0] = '\0';
+
+	// Skip leading whitespace
+	while (*src == ' ' || *src == '\t') src++;
+
+	size_t outIdx = 0;
+	while (*src && outIdx + 1 < destSize) {
+		if (*src == '\r' || *src == '\n') break;
+		if (*src == '#' || *src == ';') break;
+		if (*src == '/' && *(src + 1) == '/') break;
+		dest[outIdx++] = *src++;
+	}
+	dest[outIdx] = '\0';
+
+	// Trim trailing whitespace
+	while (outIdx > 0 && (dest[outIdx - 1] == ' ' || dest[outIdx - 1] == '\t')) {
+		dest[--outIdx] = '\0';
+	}
+}
+
+static void SafeExtractIgnoreSensors(const char* src, char* dest, size_t destSize) {
+	if (!src || !dest || destSize == 0) return;
+	dest[0] = '\0';
+
+	while (*src == ' ' || *src == '\t') src++;
+
+	size_t outIdx = 0;
+	while (*src && outIdx + 1 < destSize) {
+		if (*src == '\r' || *src == '\n' || *src == '#' || *src == ';') break;
+		if (*src == '/' && *(src + 1) == '/') break;
+		if (*src != ' ' && *src != '\t') {
+			dest[outIdx++] = *src;
+		}
+		src++;
+	}
+	dest[outIdx] = '\0';
+}
 
 //-------------------------------------------------------------------------
 //  read config file
 //-------------------------------------------------------------------------
 int
-FANCONTROL::ReadConfig(const char* configfile)
-{
+FANCONTROL::ReadConfig(const char* configfile) {
 	char buf[1024];
-
 	int i, ok = false, lcnt1 = 0, lcnt2 = 0;
-
 	int ProcessPriority = 2;
 
-	strncpy_s(this->MenuLabelSM1, sizeof(this->MenuLabelSM1), "Smart Level 1", 14);
-	strncpy_s(this->MenuLabelSM2, sizeof(this->MenuLabelSM2), "Smart Level 2", 14);
+	strncpy_s(this->MenuLabelSM1, sizeof(this->MenuLabelSM1), "Smart Level 1", _TRUNCATE);
+	strncpy_s(this->MenuLabelSM2, sizeof(this->MenuLabelSM2), "Smart Level 2", _TRUNCATE);
 
 	setzero(SensorOffset, sizeof(SensorOffset));
 	setzero(FSensorOffset, sizeof(FSensorOffset));
@@ -45,21 +73,17 @@ FANCONTROL::ReadConfig(const char* configfile)
 
 	this->fan1speed = 0;
 	this->fan2speed = 0;
-
 	this->IndSmartLevel = 0;
 
 	//
 	// read from file
 	//
-	FILE* f;
+	FILE* f = nullptr;
 	errno_t errf = fopen_s(&f, configfile, "r");
-	if (!errf) {
-		while (!feof(f)) {
-			strcpy_s(buf, sizeof(buf), "");
-
-			fgets(buf, sizeof(buf), f);
-
-			if (buf[0] == '/' || buf[0] == '#' || buf[0] == ';')
+	if (!errf && f) {
+		while (fgets(buf, sizeof(buf), f)) {
+			// Skip comment lines
+			if (buf[0] == '/' || buf[0] == '#' || buf[0] == ';' || buf[0] == '\r' || buf[0] == '\n')
 				continue;
 
 			if (_strnicmp(buf, "UseTWR=", 7) == 0) {
@@ -86,7 +110,7 @@ FANCONTROL::ReadConfig(const char* configfile)
 				this->Cycle = atoi(buf + 6);
 				continue;
 			}
-			
+
 			if (_strnicmp(buf, "IconCycle=", 10) == 0) {
 				this->IconCycle = atoi(buf + 10);
 				continue;
@@ -103,24 +127,12 @@ FANCONTROL::ReadConfig(const char* configfile)
 			}
 
 			if (_strnicmp(buf, "MenuLabelSM1=", 13) == 0) {
-				char* p = buf + 13, * p2 = this->MenuLabelSM1;
-				while (*p != '/') {	// copy until '/' excluding tab, carr ret, new line
-					if (*p != '\t' && *p != '\r' && *p != '\n')
-						*p2++ = *p;
-					p++;
-				}
-				*p2 = '\0';
+				SafeExtractString(buf + 13, this->MenuLabelSM1, sizeof(this->MenuLabelSM1));
 				continue;
 			}
 
 			if (_strnicmp(buf, "MenuLabelSM2=", 13) == 0) {
-				char* p = buf + 13, * p2 = this->MenuLabelSM2;
-				while (*p != '/') {	// copy until '/' excluding tab, carr ret, new line
-					if (*p != '\t' && *p != '\r' && *p != '\n')
-						*p2++ = *p;
-					p++;
-				}
-				*p2 = '\0';
+				SafeExtractString(buf + 13, this->MenuLabelSM2, sizeof(this->MenuLabelSM2));
 				continue;
 			}
 
@@ -136,19 +148,19 @@ FANCONTROL::ReadConfig(const char* configfile)
 
 			if (_strnicmp(buf, "SlimDialog=", 11) == 0) {
 				this->SlimDialog = atoi(buf + 11);
-				if (this->SlimDialog != 0) 
+				if (this->SlimDialog != 0)
 					this->SlimDialog = 1;
 				continue;
 			}
 
-			if (_strnicmp(buf, "level=", 6) == 0) {
+			if (_strnicmp(buf, "level=", 6) == 0 && lcnt1 < 31) {
 				sscanf_s(buf + 6, "%d %d %d %d", &this->SmartLevels[lcnt1].temp, &this->SmartLevels[lcnt1].fan, &this->SmartLevels[lcnt1].hystUp, &this->SmartLevels[lcnt1].hystDown);
 				sscanf_s(buf + 6, "%d %d %d %d", &this->SmartLevels1[lcnt1].temp1, &this->SmartLevels1[lcnt1].fan1, &this->SmartLevels1[lcnt1].hystUp1, &this->SmartLevels1[lcnt1].hystDown1);
 				lcnt1++;
 				continue;
 			}
 
-			if (_strnicmp(buf, "level2=", 7) == 0) {
+			if (_strnicmp(buf, "level2=", 7) == 0 && lcnt2 < 31) {
 				sscanf_s(buf + 7, "%d %d %d %d", &this->SmartLevels2[lcnt2].temp2, &this->SmartLevels2[lcnt2].fan2, &this->SmartLevels2[lcnt2].hystUp2, &this->SmartLevels2[lcnt2].hystDown2);
 				lcnt2++;
 				continue;
@@ -161,6 +173,11 @@ FANCONTROL::ReadConfig(const char* configfile)
 
 			if (_strnicmp(buf, "iconlevels=", 11) == 0) {
 				sscanf_s(buf + 11, "%d %d %d", &this->IconLevels[0], &this->IconLevels[1], &this->IconLevels[2]);
+				continue;
+			}
+
+			if (_strnicmp(buf, "CooldownDelay=", 14) == 0) {
+				this->CooldownDelaySec = atoi(buf + 14);
 				continue;
 			}
 
@@ -182,7 +199,7 @@ FANCONTROL::ReadConfig(const char* configfile)
 			if (_strnicmp(buf, "HK_BIOS=", 8) == 0) {
 				this->HK_BIOS_Method = buf[8] - 0x30;
 				this->HK_BIOS = buf[10];
-				if ((this->HK_BIOS == 0x46) && (buf[11] > 0x30) && (buf[11] < 0x40)) 
+				if ((this->HK_BIOS == 0x46) && (buf[11] > 0x30) && (buf[11] < 0x40))
 					this->HK_BIOS = 0x70 + atoi(buf + 11) - 1;
 				continue;
 			}
@@ -190,7 +207,7 @@ FANCONTROL::ReadConfig(const char* configfile)
 			if (_strnicmp(buf, "HK_Manual=", 10) == 0) {
 				this->HK_Manual_Method = buf[10] - 0x30;
 				this->HK_Manual = buf[12];
-				if ((this->HK_Manual == 0x46) && (buf[13] > 0x30) && (buf[13] < 0x40)) 
+				if ((this->HK_Manual == 0x46) && (buf[13] > 0x30) && (buf[13] < 0x40))
 					this->HK_Manual = 0x70 + atoi(buf + 13) - 1;
 				continue;
 			}
@@ -300,7 +317,7 @@ FANCONTROL::ReadConfig(const char* configfile)
 				this->StayOnTop = atoi(buf + 10);
 				continue;
 			}
-			
+
 			if (_strnicmp(buf, "Log2csv=", 8) == 0) {
 				this->Log2csv = atoi(buf + 8);
 				continue;
@@ -310,180 +327,36 @@ FANCONTROL::ReadConfig(const char* configfile)
 				this->ShowAll = atoi(buf + 8);
 				continue;
 			}
-			
+
 			if (_strnicmp(buf, "ShowTempIcon=", 13) == 0) {
 				this->ShowTempIcon = atoi(buf + 13);
 				continue;
 			}
 
-			if (_strnicmp(buf, "SensorName1=", 12) == 0) {
-				strncpy_s(this->gSensorNames[0], sizeof(this->gSensorNames[0]), buf + 12, 3);
-				continue;
+			// Sensor Names (1 to 16)
+			for (int sIdx = 0; sIdx < 16; sIdx++) {
+				char key[32];
+				sprintf_s(key, sizeof(key), "SensorName%d=", sIdx + 1);
+				size_t keyLen = strlen(key);
+				if (_strnicmp(buf, key, keyLen) == 0) {
+					SafeExtractString(buf + keyLen, this->gSensorNames[sIdx], sizeof(this->gSensorNames[sIdx]));
+					break;
+				}
 			}
 
-			if (_strnicmp(buf, "SensorName2=", 12) == 0) {
-				strncpy_s(this->gSensorNames[1], sizeof(this->gSensorNames[1]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName3=", 12) == 0) {
-				strncpy_s(this->gSensorNames[2], sizeof(this->gSensorNames[2]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName4=", 12) == 0) {
-				strncpy_s(this->gSensorNames[3], sizeof(this->gSensorNames[3]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName5=", 12) == 0) {
-				strncpy_s(this->gSensorNames[4], sizeof(this->gSensorNames[4]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName6=", 12) == 0) {
-				strncpy_s(this->gSensorNames[5], sizeof(this->gSensorNames[5]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName7=", 12) == 0) {
-				strncpy_s(this->gSensorNames[6], sizeof(this->gSensorNames[6]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName8=", 12) == 0) {
-				strncpy_s(this->gSensorNames[7], sizeof(this->gSensorNames[7]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName9=", 12) == 0) {
-				strncpy_s(this->gSensorNames[8], sizeof(this->gSensorNames[8]), buf + 12, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName10=", 13) == 0) {
-				strncpy_s(this->gSensorNames[9], sizeof(this->gSensorNames[9]), buf + 13, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName11=", 13) == 0) {
-				strncpy_s(this->gSensorNames[10], sizeof(this->gSensorNames[10]), buf + 13, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName12=", 13) == 0) {
-				strncpy_s(this->gSensorNames[11], sizeof(this->gSensorNames[11]), buf + 13, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName13=", 13) == 0) {
-				strncpy_s(this->gSensorNames[12], sizeof(this->gSensorNames[12]), buf + 13, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName14=", 13) == 0) {
-				strncpy_s(this->gSensorNames[13], sizeof(this->gSensorNames[13]), buf + 13, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName15=", 13) == 0) {
-				strncpy_s(this->gSensorNames[14], sizeof(this->gSensorNames[14]), buf + 13, 3);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorName16=", 13) == 0) {
-				strncpy_s(this->gSensorNames[15], sizeof(this->gSensorNames[15]), buf + 13, 3);
-				continue;
-			}
-
-			if (_strnicmp(buf, "SensorOffset1=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[0].offs, &this->SensorOffset[0].hystMin, &this->SensorOffset[0].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset2=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[1].offs, &this->SensorOffset[1].hystMin, &this->SensorOffset[1].hystMax);
-				continue;
-			}
-
-			if (_strnicmp(buf, "SensorOffset3=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[2].offs, &this->SensorOffset[2].hystMin, &this->SensorOffset[2].hystMax);
-				continue;
-			}
-
-			if (_strnicmp(buf, "SensorOffset4=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[3].offs, &this->SensorOffset[3].hystMin, &this->SensorOffset[3].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset5=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[4].offs, &this->SensorOffset[4].hystMin, &this->SensorOffset[4].hystMax);
-				continue;
-			}
-
-			if (_strnicmp(buf, "SensorOffset6=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[5].offs, &this->SensorOffset[5].hystMin, &this->SensorOffset[5].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset7=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[6].offs, &this->SensorOffset[6].hystMin, &this->SensorOffset[6].hystMax);
-				continue;
-			}
-
-			if (_strnicmp(buf, "SensorOffset8=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[7].offs, &this->SensorOffset[7].hystMin, &this->SensorOffset[7].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset9=", 14) == 0) {
-				sscanf_s(buf + 14, "%d %d %d", &this->SensorOffset[8].offs, &this->SensorOffset[8].hystMin, &this->SensorOffset[8].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset10=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[9].offs, &this->SensorOffset[9].hystMin, &this->SensorOffset[9].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset11=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[10].offs, &this->SensorOffset[10].hystMin, &this->SensorOffset[10].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset12=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[11].offs, &this->SensorOffset[11].hystMin, &this->SensorOffset[11].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset13=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[12].offs, &this->SensorOffset[12].hystMin, &this->SensorOffset[12].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset14=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[13].offs, &this->SensorOffset[13].hystMin, &this->SensorOffset[13].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset15=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[14].offs, &this->SensorOffset[14].hystMin, &this->SensorOffset[14].hystMax);
-				continue;
-			}
-			
-			if (_strnicmp(buf, "SensorOffset16=", 15) == 0) {
-				sscanf_s(buf + 15, "%d %d %d", &this->SensorOffset[15].offs, &this->SensorOffset[15].hystMin, &this->SensorOffset[15].hystMax);
-				continue;
+			// Sensor Offsets (1 to 16)
+			for (int sIdx = 0; sIdx < 16; sIdx++) {
+				char key[32];
+				sprintf_s(key, sizeof(key), "SensorOffset%d=", sIdx + 1);
+				size_t keyLen = strlen(key);
+				if (_strnicmp(buf, key, keyLen) == 0) {
+					sscanf_s(buf + keyLen, "%d %d %d", &this->SensorOffset[sIdx].offs, &this->SensorOffset[sIdx].hystMin, &this->SensorOffset[sIdx].hystMax);
+					break;
+				}
 			}
 
 			if (_strnicmp(buf, "IgnoreSensors=", 14) == 0) {
-				char* p = buf + 14, * p2 = this->IgnoreSensors;
-				while (*p) {	// copy excluding space and tab
-					if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
-						*p2++ = *p;
-					p++;
-				}
-				*p2 = '\0';
+				SafeExtractIgnoreSensors(buf + 14, this->IgnoreSensors, sizeof(this->IgnoreSensors));
 				continue;
 			}
 		}
@@ -496,7 +369,6 @@ FANCONTROL::ReadConfig(const char* configfile)
 				HWND_DESKTOP,
 				(DLGPROC)BaseDlgProc,
 				(LPARAM)this);
-
 		else
 			this->hwndDialog = ::CreateDialogParam(hinstapp,
 				MAKEINTRESOURCE(9002),
@@ -520,31 +392,41 @@ FANCONTROL::ReadConfig(const char* configfile)
 		ok = true;
 
 		this->Trace("Current Config:");
-		this->Trace(FANCONTROLVERSION);
+		this->Trace("TPFanControl Version: " FANCONTROLVERSION);
 	}
 	else {
-		this->Trace("TPFanControl.ini missing, default values:");
+		this->Trace("TPFanControl.ini missing, using default values.");
 	}
 
-	HANDLE hLockS = CreateMutex(NULL, FALSE, "TPFanControlMutex01");
+	// System Information & Diagnostics Trace
+	std::string tpModel = SysInfo::GetThinkPadModel();
+	std::string biosVer = SysInfo::GetBIOSVersion();
+	std::string osVer = SysInfo::GetWindowsVersionDescription();
+	bool isAdmin = SysInfo::IsRunningAsAdmin();
+	bool hvciActive = SysInfo::IsMemoryIntegrityHVCIActive();
 
-	if (hLockS == NULL) Runs_as_service = true;
-	if (WAIT_OBJECT_0 != WaitForSingleObject(hLockS, 0))
-		Runs_as_service = true;
+	sprintf_s(buf, sizeof(buf), "System: %s | BIOS: %s", tpModel.c_str(), biosVer.c_str());
+	this->Trace(buf);
+	sprintf_s(buf, sizeof(buf), "OS: %s | Admin: %s | HVCI: %s", osVer.c_str(), isAdmin ? "YES" : "NO", hvciActive ? "ACTIVE" : "OFF");
+	this->Trace(buf);
 
-	//Offset Fahrenheit to Celsius
+	// Driver initialization & diagnostics
+	if (DriverManager::Initialize(true)) {
+		sprintf_s(buf, sizeof(buf), "HAL Driver: %s (%s)", DriverManager::GetActiveDriverName(), DriverManager::GetActiveDriverStatus());
+		this->Trace(buf);
+	}
+
+	// Offset Fahrenheit to Celsius
 	if (this->SmartLevels[0].temp >= 80) Fahrenheit = true;
 
 	// Set ProcessPriority
-	bool _SPC;
 	switch (ProcessPriority) {
-	case 5: _SPC = SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS); break;
-	case 4: _SPC = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); break;
-	case 3: _SPC = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS); break;
-//  case 2: _SPC = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); break;
-	case 1: _SPC = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS); break;
-	case 0: _SPC = SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS); break;
-	default: break; // _SPC = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); 
+	case 5: SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS); break;
+	case 4: SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); break;
+	case 3: SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS); break;
+	case 1: SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS); break;
+	case 0: SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS); break;
+	default: SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); break;
 	}
 
 	//
@@ -591,10 +473,8 @@ FANCONTROL::ReadConfig(const char* configfile)
 	}
 	this->Trace(buf);
 
-	//Levels2	
-
-	if (this->SmartLevels2[0].temp2 != 0)
-	{
+	// Levels2	
+	if (this->SmartLevels2[0].temp2 != 0) {
 		if (Fahrenheit) {
 			strcpy_s(buf, sizeof(buf), "  ");
 			for (i = 0; this->SmartLevels2[i].temp2 != -1; i++) {
@@ -642,8 +522,7 @@ FANCONTROL::ReadConfig(const char* configfile)
 	sprintf_s(buf, sizeof(buf), "  BluetoothEDR= %d, NoWaitMessage= %d, ShowBiasedTemps= %d", this->BluetoothEDR, NoWaitMessage, ShowBiasedTemps);
 	this->Trace(buf);
 
-	//ManModeExit Fahrenheit to Celsius and v.v.
-
+	// ManModeExit Fahrenheit to Celsius and v.v.
 	if (Fahrenheit && (this->ManModeExit == 80))
 		this->ManModeExit = (this->ManModeExit * 9 / 5) + 32;
 
@@ -655,14 +534,14 @@ FANCONTROL::ReadConfig(const char* configfile)
 	sprintf_s(buf, sizeof(buf), "  ManModeExit= %d, SecWinUptime= %d, SecStartDelay= %d", this->ManModeExit, this->SecWinUptime, this->SecStartDelay);
 	this->Trace(buf);
 
-	//Offset& Smartlevels Fahrenheit to Celsius
+	// Offset & Smartlevels Fahrenheit to Celsius
 	if (Fahrenheit) {
 		for (i = 0; this->SmartLevels[i].temp != -1; i++) { this->SmartLevels[i].temp = (this->SmartLevels[i].temp - 32) * 5 / 9; }
 		for (i = 0; this->SmartLevels1[i].temp1 != -1; i++) { this->SmartLevels1[i].temp1 = (this->SmartLevels1[i].temp1 - 32) * 5 / 9; }
-		if (this->SmartLevels2[0].temp2 == 0); // Indikator für 2.Profil
-		else this->SmartLevels2[0].temp2 = (this->SmartLevels2[0].temp2 - 32) * 5 / 9;
+		if (this->SmartLevels2[0].temp2 != 0) {
+			this->SmartLevels2[0].temp2 = (this->SmartLevels2[0].temp2 - 32) * 5 / 9;
+		}
 		for (i = 1; this->SmartLevels2[i].temp2 != -1; i++) { this->SmartLevels2[i].temp2 = (this->SmartLevels2[i].temp2 - 32) * 5 / 9; }
-		//		for (i= 0; i<15; i++) {SensorOffset[i]= SensorOffset[i] * 5/9;}
 		this->IconLevels[0] = (this->IconLevels[0] - 32) * 5 / 9;
 		this->IconLevels[1] = (this->IconLevels[1] - 32) * 5 / 9;
 		this->IconLevels[2] = (this->IconLevels[2] - 32) * 5 / 9;
@@ -671,10 +550,10 @@ FANCONTROL::ReadConfig(const char* configfile)
 	this->Trace("");
 
 	if (this->Log2csv == 1) {
-		int	delfile = system("del TPFanControl_last_csv.txt && ren TPFanControl_csv.txt TPFanControl_last_csv.txt");
+		system("del TPFanControl_last_csv.txt >nul 2>&1 && ren TPFanControl_csv.txt TPFanControl_last_csv.txt >nul 2>&1");
 
-		sprintf_s(buf, sizeof(buf), "time;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;rpm;fan;switch;", 
-			this->gSensorNames[0], this->gSensorNames[1], this->gSensorNames[2], 
+		sprintf_s(buf, sizeof(buf), "time;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;rpm;fan;switch;",
+			this->gSensorNames[0], this->gSensorNames[1], this->gSensorNames[2],
 			this->gSensorNames[3], this->gSensorNames[4], this->gSensorNames[5],
 			this->gSensorNames[6], this->gSensorNames[7], this->gSensorNames[8],
 			this->gSensorNames[9], this->gSensorNames[10], this->gSensorNames[11]);
@@ -702,21 +581,17 @@ FANCONTROL::CurrentDateTimeLocalized(char* result, size_t sizeof_result) {
 	SYSTEMTIME s;
 	::GetLocalTime(&s);
 
-	char otfmt[64] = "HH:mm:ss", otime[64];
-	char odfmt[128], odate[64];
+	char otfmt[64] = "HH:mm:ss", otime[64] = "";
+	char odfmt[128] = "yyyy-MM-dd", odate[64] = "";
 
 	::GetLocaleInfo(LOCALE_USER_DEFAULT, LOCALE_STIMEFORMAT, otfmt, sizeof(otfmt));
-
 	::GetTimeFormat(LOCALE_USER_DEFAULT, 0, &s, otfmt, otime, sizeof(otime));
 
 	::GetLocaleInfo(LOCALE_USER_DEFAULT, LOCALE_SSHORTDATE, odfmt, sizeof(odfmt));
-
 	::GetDateFormat(LOCALE_USER_DEFAULT, 0, &s, odfmt, odate, sizeof(odate));
 
 	setzero(result, sizeof_result);
-	strncpy_s(result, sizeof_result, odate, sizeof_result - 2);
-	strcat_s(result, sizeof_result, " ");
-	strncat_s(result, sizeof_result, otime, sizeof_result - strlen(result) - 1);
+	sprintf_s(result, sizeof_result, "%s %s", odate, otime);
 }
 
 //-------------------------------------------------------------------------
@@ -727,25 +602,22 @@ FANCONTROL::CurrentTimeLocalized(char* result, size_t sizeof_result) {
 	SYSTEMTIME s;
 	::GetLocalTime(&s);
 
-	char otfmt[64] = "HH:mm:ss", otime[64];
-
+	char otfmt[64] = "HH:mm:ss", otime[64] = "";
 	::GetLocaleInfo(LOCALE_USER_DEFAULT, LOCALE_STIMEFORMAT, otfmt, sizeof(otfmt));
-
 	::GetTimeFormat(LOCALE_USER_DEFAULT, 0, &s, otfmt, otime, sizeof(otime));
 
 	setzero(result, sizeof_result);
-	strncat_s(result, sizeof_result, otime, sizeof_result - 1);
+	strncpy_s(result, sizeof_result, otime, _TRUNCATE);
 }
 
 //-------------------------------------------------------------------------
-//  
+//  IsMinimized
 //-------------------------------------------------------------------------
 bool
 FANCONTROL::IsMinimized(void) const {
 	WINDOWPLACEMENT wp = NULLSTRUCT;
-
+	wp.length = sizeof(wp);
 	::GetWindowPlacement(this->hwndDialog, &wp);
-
 	return wp.showCmd == SW_SHOWMINIMIZED;
 }
 
@@ -758,13 +630,12 @@ FANCONTROL::Trace(const char* text) {
 
 	this->CurrentDateTimeLocalized(datebuf, sizeof(datebuf));
 
-	if (strlen(text))
+	if (text && strlen(text) > 0)
 		sprintf_s(line, sizeof(line), "[%s] %s\r\n", datebuf, text);
 	else
 		strcpy_s(line, sizeof(line), "\r\n");
 
 	::GetDlgItemText(this->hwndDialog, 9200, trace, sizeof(trace) - strlen(line) - 1);
-
 	strcat_s(trace, sizeof(trace), line);
 
 	// display 100 lines max
@@ -782,9 +653,9 @@ FANCONTROL::Trace(const char* text) {
 
 	// write logfile
 	if (this->Log2File == 1) {
-		FILE* flog;
+		FILE* flog = nullptr;
 		errno_t errflog = fopen_s(&flog, "TPFanControl.log", "ab");
-		if (!errflog) {
+		if (!errflog && flog) {
 			fwrite(line, strlen(line), 1, flog);
 			fclose(flog);
 		}
@@ -802,40 +673,38 @@ FANCONTROL::Tracecsv(const char* text) {
 
 	this->CurrentTimeLocalized(datebuf, sizeof(datebuf));
 
-	if (strlen(text))
+	if (text && strlen(text) > 0)
 		sprintf_s(line, sizeof(line), "%s; %s\r\n", datebuf, text);
 	else
 		strcpy_s(line, sizeof(line), "\r\n");
 
 	// write logfile
 	if (this->Log2csv == 1) {
-		FILE* flogcsv;
+		FILE* flogcsv = nullptr;
 		errno_t errflogcsv = fopen_s(&flogcsv, "TPFanControl_csv.txt", "ab");
-		if (!errflogcsv) { 
-			fwrite(line, strlen_s(line, sizeof(line)), 1, flogcsv); 
-			fclose(flogcsv); 
+		if (!errflogcsv && flogcsv) {
+			fwrite(line, strlen(line), 1, flogcsv);
+			fclose(flogcsv);
 		}
 	}
 }
 
 void
 FANCONTROL::Tracecsvod(const char* text) {
-	char datebuf[128] = "", line[512] = "";
+	char line[512] = "";
 
-	this->CurrentDateTimeLocalized(datebuf, sizeof(datebuf));
-
-	if (strlen(text))
+	if (text && strlen(text) > 0)
 		sprintf_s(line, sizeof(line), "%s\r\n", text);
 	else
 		strcpy_s(line, sizeof(line), "\r\n");
 
 	// write logfile
 	if (this->Log2csv == 1) {
-		FILE* flogcsv;
+		FILE* flogcsv = nullptr;
 		errno_t errflogcsv = fopen_s(&flogcsv, "TPFanControl_csv.txt", "ab");
-		if (!errflogcsv) { 
-			fwrite(line, strlen(line), 1, flogcsv); 
-			fclose(flogcsv); 
+		if (!errflogcsv && flogcsv) {
+			fwrite(line, strlen(line), 1, flogcsv);
+			fclose(flogcsv);
 		}
 	}
 }
@@ -847,7 +716,6 @@ HANDLE
 FANCONTROL::CreateThread(int(_stdcall* fnct)(ULONG), ULONG p) {
 	LPTHREAD_START_ROUTINE thread = (LPTHREAD_START_ROUTINE)fnct;
 	DWORD tid;
-	HANDLE hThread;
-	hThread = ::CreateThread(NULL, 8 * 4096, thread, (void*)p, 0, &tid);
+	HANDLE hThread = ::CreateThread(NULL, 8 * 4096, thread, (void*)p, 0, &tid);
 	return hThread;
 }
