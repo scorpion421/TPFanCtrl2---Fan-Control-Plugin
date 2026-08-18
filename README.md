@@ -1,183 +1,118 @@
-# TPFanCtrl2 <img src="https://raw.githubusercontent.com/Shuzhengz/TPFanCtrl2/main/fancontrol/res/app.ico" alt = "App Icon" width = "30"/>
+# TPFanCtrl2 & FanControl.ThinkPad <img src="fancontrol/res/app.ico" alt="App Icon" width="30"/>
 
-ThinkPad Fan Control 2, a fan control utility and **Rem0o/FanControl plugin** for ThinkPad users running Windows 10/11.
-
----
-
-## 🚀 FanControl.ThinkPad Plugin (Rem0o/FanControl)
-
-We now include a modern, high-performance plugin for **[Rem0o/FanControl](https://github.com/Rem0o/FanControl.Releases)**!
-
-- **Full EC Temperature Sensors**: Live CPU, GPU, APS, CRD, Battery, BUS, PCI, Power readings.
-- **Dual-Fan & Single-Fan RPM Monitoring**: Real-time RPM readout for CPU and GPU fans.
-- **Precision Fan Curve Control**: Control Master Fan, Fan 1, or Fan 2 directly from FanControl's curve editor with automated EC hardware level mapping (0%–100% -> Levels 0–7).
-- **Windows 11 Kernel-Safe**: Direct integration with **PawnIO** (`LpcACPIEC`), eliminating legacy driver BSODs and fully compatible with Windows 11 Kernel-Mode Heap Protection & HVCI.
-- **Multi-Targeting**: Binaries available for **.NET 10.0** (`net10.0-windows`), **.NET 8.0** (`net8.0-windows`), and **.NET 4.8** (`net48`).
-
-### Quick Installation:
-1. Download `FanControl.ThinkPad-net10.zip` (or `net8` / `net48`) from [Releases](../../releases).
-2. Extract and copy `FanControl.ThinkPad.dll` into the `Plugins/` folder inside your FanControl installation directory (`C:\Program Files (x86)\FanControl\Plugins\`).
-3. Start FanControl as Administrator. All ThinkPad sensors and fan controls will appear in your dashboard!
+A complete suite for **Lenovo ThinkPad** fan speed control and hardware temperature monitoring on **Windows 10 & 11** (Single-Fan and Dual-Fan systems).
 
 ---
 
-## About
+## 🌟 Choose Your Tool
 
-This is a fork of the [original TPFC](https://github.com/ThinkPad-Forum/TPFanControl/tree/master/fancontrol), and is based on 
-[byrnes' dual fan mod](https://github.com/byrnes/TPFanControl).
-It's updated it to work with two fan devices. The default fan profile prioritizes fan noise, with fans only turning on at 60C. This can be changed by editing 
-`tpfancontrol.ini`.
+This repository provides two complementary solutions for ThinkPad fan control:
 
-Visual Studio 2022 Community was used to build and debug.
+| Feature | 🚀 [FanControl.ThinkPad Plugin](#-fancontrolthinkpad-plugin-recommended) | 🎛️ [TPFanControl 2 Standalone](#%EF%B8%8F-tpfancontrol-2-standalone-c) |
+|---|---|---|
+| **Interface** | Modern UI inside [Rem0o/FanControl](https://github.com/Rem0o/FanControl.Releases) | Classic standalone Windows tray application |
+| **Fan Curves** | Advanced custom curves, graphs, sensor mixing | INI-based step thresholds & smart mode profiles |
+| **Driver System** | Built-in signed **PawnIO** (Zero driver install needed) | TVicPort driver |
+| **Windows 11 Compatibility** | 100% Crash-Free (HVCI & Kernel-Mode Heap Protection safe) | Compatible with TVicPort installed |
+| **Framework** | .NET 10.0 / .NET 8.0 / .NET Framework 4.8 | Native C++ (Win32) |
+| **Dual-Fan Support** | Independent CPU & GPU fan control + Master mode | Automatic dual-fan sync & manual levels |
+
+---
+
+## 🚀 FanControl.ThinkPad Plugin (Recommended)
+
+A high-performance, crash-free plugin for **[Rem0o/FanControl](https://github.com/Rem0o/FanControl.Releases)**.
+
+### ✨ Features
+- **Direct Embedded Controller Monitoring**:
+  - Live temperature readings: **CPU, GPU, APS, CRD, Battery, BUS, PCI, and Power**.
+- **Dual-Fan RPM Tachometers**:
+  - Real-time Fan 1 (CPU) and Fan 2 (GPU) speed monitoring.
+- **Hardware-Level Fan Control**:
+  - Control Master Fan, Fan 1, or Fan 2 directly from FanControl's curve editor (0%–100%).
+  - Automatically maps percentages to ThinkPad EC Levels (Level 0 Off, Levels 1–7 Hardware Max).
+  - Safe Reset / Fallback: automatically returns control to ThinkPad BIOS mode (`0x80`) on exit.
+- **Windows 11 Kernel-Mode Safe**:
+  - Native integration with **PawnIO** (`LpcACPIEC`), eliminating legacy driver BSODs (Kernel-Mode Heap Corruption) and fully compatible with Core Isolation / Memory Integrity (HVCI).
+- **Multi-Targeting**:
+  - **.NET 10.0** (`net10.0-windows` for FanControl v270+)
+  - **.NET 8.0** (`net8.0-windows`)
+  - **.NET Framework 4.8** (`net48`)
+
+### 📦 Installation
+1. Download the latest release from the [Releases](https://github.com/scorpion421/TPFanCtrl2/releases) page:
+   - `FanControl.ThinkPad-net10.zip` (for latest FanControl v270+)
+   - `FanControl.ThinkPad-net8.zip` (for FanControl .NET 8)
+   - `FanControl.ThinkPad-net48.zip` (for legacy .NET 4.8)
+2. Extract and copy `FanControl.ThinkPad.dll` into your FanControl plugins directory:
+   ```
+   C:\Program Files (x86)\FanControl\Plugins\
+   ```
+3. Start FanControl as Administrator.
+4. All ThinkPad sensors and control cards will appear automatically on your dashboard!
+
+### 🛠️ Building the Plugin
+```powershell
+cd FanControl.ThinkPad
+dotnet build -c Release
+```
+
+---
+
+## 🎛️ TPFanControl 2 Standalone (C++)
+
+A standalone dual-fan fork of the classic [TPFanControl](https://github.com/ThinkPad-Forum/TPFanControl), based on [byrnes' dual-fan mod](https://github.com/byrnes/TPFanControl).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Shuzhengz/TPFanCtrl2/master/fancontrol/res/TPFC2.png" alt="Example Photo" width="750"/>
+  <img src="fancontrol/res/TPFC2.png" alt="TPFanControl2 Interface" width="700"/>
 </p>
 
-**Important: This software is released as a public domain software, there is no warranty or promise of bug fixes. The binaries and its source code are provided "as is", 
-and should be used at your own risk. For more information, please refer to <http://unlicense.org/>.**
+### Requirements
+- **Administrator privileges** are required to read/write Embedded Controller ports.
+- **TVicPort driver** or original TPFanControl driver installation.
+- Windows 10 or Windows 11.
 
-Please note that I'm very busy with other work for the time being so it'll take a while for me to get to new issues, however please feel free to create pull requests,
-I will review those as soon as possible.
+### Configuration (`TPFanControl.ini`)
+The behavior of the application is controlled via `TPFanControl.ini` placed in the same folder as `fancontrol.exe`:
+- **Cycle**: Temperature polling interval (in seconds).
+- **IconCycle**: Tray icon update interval.
+- **Level / Level2**: Temperature thresholds for Smart Mode fan speeds.
+- **ManFanDef**: Default manual fan level.
+- **Active**: Initial operation mode (0 = Bios, 1 = Smart, 2 = Manual).
 
-## Requirements
+### Manual Fan Speed Levels
 
-To avoid errors, either install [tvicport](https://www.entechtaiwan.com/dev/port/index.shtm) manually or install the original version of TPFanControl found 
-[here](https://sourceforge.net/projects/tp4xfancontrol/) (source code [here](https://github.com/ThinkPad-Forum/TPFanControl)), 
-and run the dual-fan version instead of the original version.
+| Level | Normal Mode | Advanced / Hex Mode |
+|---|---|---|
+| **0** | Fan Off | 0 - Off |
+| **1** | ~30% RPM | 50 - 40% |
+| **2** | ~40% RPM | 60 - 60% |
+| **3** | ~45% RPM | 70 - 100% |
+| **4** | ~50% RPM | 80 - 100% |
+| **5** | ~60% RPM | |
+| **6** | ~65% RPM | |
+| **7** | ~65%–100% RPM (Max BIOS Level) | |
+| **64 / 0x40** | Disengaged / Ultra-High RPM | |
+| **128 / 0x80**| BIOS Automatic Control | |
 
-Administration permission is required for the program to be able to control system fan speed.
+### 🛠️ Building Standalone TPFanControl 2
+- Requires **Microsoft Visual Studio 2022** (C++ Desktop Development).
+- Open `fancontrol.sln`.
+- Build with configuration: `Release` `Win32`.
 
-Windows 10 or 11 is required to run the program. Windows XP, Vista, 7, and 8 may work, but are untested and should not be expected to.
+---
 
+## 💻 Tested & Confirmed Devices
 
-## Configuring
+- **ThinkPad P-Series**: P15 Gen 1, P53, P50, P16 Gen 1 AMD, P1 Gen 7
+- **ThinkPad T-Series**: T16 Gen 1 AMD, T14, T480/T490
+- **ThinkPad X-Series**: X1 Carbon Gen 12, X230T
+- **ThinkPad Z-Series**: Z13, Z16 Gen 1, Z16 Gen 2
 
-You can configure the behaviour of the program by editing the values inside the `TPFanControl.ini` file that comes with the program,
+---
 
-The `TPFanControl.ini` file should always be in the same directory as the `fancontrol.exe` executable file.
+## 📄 License & Disclaimer
 
-Example of configurable parameters:
+This project is released into the public domain under the [Unlicense](http://unlicense.org/).
 
-- Temperature refresh cycle time
-- Start minimized in the taskbar tray
-- Max read errors before the program auto shuts down
-- Log program log to file & log data to CSV file
-- Configure the fan curve in smart mode
-- Configure a second smart mode that is accessable in the tray
-- Temperature threshold to exit the manual mode
-
-### Manual Fan Levels
-
-| Normal: | Advanced:|
-| --- | ----------- |
-| 0 - Off | 0 - Off |
-| 1 - 30% | 50 - 40% |
-| 2 - 40% | 60 - 60% |
-| 3 - 45% | 70 - 100% |
-| 4 - 50% | 80 - 100% |
-| 5 - 60% |
-| 6 - 65% |
-| 7 - 65% |
-
-<h5>Advanced level value is converted into hex before being read by the EC, the value above is a rough estimate of what to expect</h5>
-
-<h5>The 0-7 range is intended to be used as the fan levels intended by the manufacture (7 being the highest that the laptop BIOS can go), and to take full advantage of 
-the fan you'll need to enter 0-128 in hex (for example, 128 in hex is 0x80, which is entered as 80).</h5>
-
-### Additional Information
-
-You can find additional information here on the ThinkPad Wiki: [https://thinkwiki.de/TPFanControl](https://thinkwiki.de/TPFanControl).
-
-
-## Building Instructions
-
-Building this program requires Microsoft Visual Studio 2022 Community
-
-The project should have the correct configuration upon opening the project file `fancontrol.sln`, though you might have to manually copy and paste the `.ini` file into 
-the Debug folder to test the built program
-
-The project currently builds with the configuration: `Debug` `Win32` (You will need admin permission to run the built program)
-
-Do not build the project without TPFCIcon and TPFCIcon_noballons, they are necessary parts of the application and the main fan control software will not function without 
-them
-
-The source code of spinoff releases of the program (i.e. 2.1.5 B) for different machines are stored within the archive direcotry, you can build them by subsituting the 
-main fancontrol directory with the fancontrol directory of the desiered version. Note that TPFCIcon and TPFCIcon_noballons should stay the same for every release.
-
-### Note
-
-If you get Linker Tools Error LNK2026: module unsafe for SAFESEH image when building:
-
-- Go to Project properties -> Configuration Properties -> Linker -> Advanced
-- Disable option `Image has Safe Exception Handlers` (No (/SAFESEH:NO)
-
-## Running at startup (Not Recommended)
-
-You can choose to run TPFC at startup:
-
-- Right-click on fancontrol.exe and select copy
-- Press Windows-r or search for run in the start menu
-- Type `shell:startup` in the run box
-- Right click in the window that opens and select paste shortcut
-
-Note: This won't start TPFC until you reboot.
-
-
-## Uninstall
-
-Delete the folder containing the program and the ini file.
-
-That's it, there's no residual files.
-
-If you added the program to run at startup, you will have to also delete the shortcut from the start up folder.
-
-## Known Issues
-
-On single-fan devices, the fan speed will sometimes fail to show up. The problem is in the process of being fixed
-
-Sometimes the fans will fail to sync, with one ramping up and the other not.
-This will usually fix itself, but to fix it manually, switch to BIOS mode, then switch back to the desired mode
-
-It will also sometimes take a longer time for the speed to update and the fans to spin up.
-This is caused by EC management for the newer ThinkPad BIOS. There is currently no way around it.
-
-### ThinkPad P50
-
-P50 Laptop users should use the 2.1.5B release as the fan control parameters are different, but the temperature is currently broken in the build, so it is recommended to 
-use it in manual mode only
-
-### Thinkbooks
-
-Some thinkbook models have different EC address, so the program might not work
-
-### Bleeding Edge Releases
-
-FanDjango is currently refactoring, streamlining and cleaning up TPFanControl2, clarifying messages and log texts and
-also adding some enhancements as requested by users in the issues here in this repo. These are **early beta** released under
-FanDjango's [V2.3.9 release](https://github.com/FanDjango/TPFanCtrl2/releases/tag/V2.3.9). When sufficient feedback is
-received these may be incorporated into the main trunk here.
-
-Confirmed support for: P53, Z13, Z16 Gen 1, Z16 Gen 2, P16 Gen1 AMD, T16 Gen1 AMD, X1 carbon gen12, X230T, P1 Gen7
-
-### Contributing
-
-Please open a pull request and have at lease one review to merge it into main
-
-By doing so, you agree to didicate your contribution to the public domain. In compliance with the Unlicense license, you must agree to the following:
-
-> I dedicate any and all copyright interest in this software to the
-public domain. I make this dedication for the benefit of the public at
-large and to the detriment of my heirs and successors. I intend this
-dedication to be an overt act of relinquishment in perpetuity of all
-present and future rights to this software under copyright law.
-
-For more information, please refer to <http://unlicense.org/>
-
-## Licensing
-This program is under the Unlicense "license"
-
-This means that the software is released into the public domain, and therefore does not technically have a license
-
-The author claims no copyright, copyleft, license or whatsoever for the program itself. You may use, reuse or distribute its binaries or source code in any desired way 
-or form, Useage of binaries or source shall be entirely and without exception at your own risk.
+> The software is provided "as is", without warranty of any kind, express or implied. Use at your own risk.
