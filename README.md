@@ -40,7 +40,7 @@ A high-performance, crash-free plugin for **[Rem0o/FanControl](https://github.co
   - **.NET Framework 4.8** (`net48`)
 
 ### 📦 Installation
-1. Download the latest release from the [Releases](https://github.com/scorpion421/TPFanCtrl2/releases) page:
+1. Download the latest release from the [Releases](https://github.com/scorpion421/TPFanCtrl2---Fan-Control-Plugin/releases) page:
    - `FanControl.ThinkPad-net10.zip` (for latest FanControl v270+)
    - `FanControl.ThinkPad-net8.zip` (for FanControl .NET 8)
    - `FanControl.ThinkPad-net48.zip` (for legacy .NET 4.8)
