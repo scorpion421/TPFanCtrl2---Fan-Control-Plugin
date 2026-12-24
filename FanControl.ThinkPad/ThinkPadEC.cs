@@ -53,7 +53,6 @@ namespace FanControl.ThinkPad
 
     public class ThinkPadSnapshot
     {
-        public byte FanCtrl { get; set; } = 0x80;
         public int Fan1Rpm { get; set; }
         public int Fan2Rpm { get; set; }
         public byte[] Temps { get; set; } = new byte[256];
@@ -130,6 +129,12 @@ namespace FanControl.ThinkPad
 
         /// <summary>Last level successfully written per physical fan (index 0 = CPU, 1 = GPU).</summary>
         private readonly byte[] _fanLevel = { LEVEL_UNKNOWN, LEVEL_UNKNOWN };
+
+        /// <summary>
+        /// Last value read from 0x2F, by the poll or after a level write. Only used by
+        /// <see cref="SetFanControl"/> to notice that the firmware replaced our levels.
+        /// </summary>
+        private byte _lastFanCtrl = FAN_AUTO;
 
         /// <summary>Number of snapshot refreshes, used to schedule the fan 2 RPM read.</summary>
         private int _pollCount;
@@ -659,6 +664,16 @@ namespace FanControl.ThinkPad
         //  HIGH-LEVEL: Refresh Snapshot & Control
         // ================================================================
 
+        /// <summary>
+        /// Acquires _ecMutex. An abandoned mutex (its owner died) is acquired as well and must be
+        /// released like any other; treating it as a failure would leave this thread owning it forever.
+        /// </summary>
+        private bool LockEc(int timeoutMs)
+        {
+            try { return _ecMutex.WaitOne(timeoutMs); }
+            catch (AbandonedMutexException) { return true; }
+        }
+
         public bool RefreshSnapshot()
         {
             if (IsMockMode)
@@ -670,13 +685,13 @@ namespace FanControl.ThinkPad
             bool locked = false;
             try
             {
-                locked = _ecMutex.WaitOne(200);
+                locked = LockEc(200);
                 if (!locked || IsMockMode) return false; // IsMockMode: Dispose() ran while we waited
 
                 // Monitoring is read-only in steady state. Any failed transaction aborts the poll
                 // instead of continuing to hammer a busy EC.
                 if (!EcReadByte(EC_FAN_CTRL, out byte fc)) return false;
-                Snapshot.FanCtrl = fc;
+                _lastFanCtrl = fc;
 
                 if (!SelectFan(FAN_SELECT_CPU) || !ReadFanRpm(out int rpm1)) return false;
                 Snapshot.Fan1Rpm = rpm1;
@@ -753,11 +768,7 @@ namespace FanControl.ThinkPad
         /// </summary>
         public void SetFanControl(byte fanLevel, byte fanIndex = 0)
         {
-            if (IsMockMode)
-            {
-                Snapshot.FanCtrl = fanLevel;
-                return;
-            }
+            if (IsMockMode) return;
 
             bool cpu = fanIndex != 2; // master (0) or fan 1
             bool gpu = fanIndex != 1; // master (0) or fan 2
@@ -765,29 +776,37 @@ namespace FanControl.ThinkPad
             bool locked = false;
             try
             {
-                locked = _ecMutex.WaitOne(1000);
+                locked = LockEc(1000);
                 if (!locked || IsMockMode) return;
 
                 // 0x2F reads back the last level written to either fan, so it only tells whether the
                 // firmware replaced our levels (e.g. 0x80 after resume), not which fan holds which level.
-                bool ecHoldsOurLevel = Snapshot.FanCtrl == _fanLevel[0] || Snapshot.FanCtrl == _fanLevel[1];
+                // Known hole: a reset goes unnoticed while one fan was itself set to the value the
+                // firmware resets to. E.g. fan 2 handed back with 0x80 and fan 1 on a manual level:
+                // after a firmware reset 0x2F reads 0x80, which matches fan 2, so fan 1's level is
+                // not re-applied until it changes.
+                bool ecHoldsOurLevel = _lastFanCtrl == _fanLevel[0] || _lastFanCtrl == _fanLevel[1];
                 bool cpuDone = !cpu || (_fanLevel[0] == fanLevel && ecHoldsOurLevel);
                 bool gpuDone = !gpu || (_fanLevel[1] == fanLevel && ecHoldsOurLevel);
                 if (cpuDone && gpuDone) return;
 
-                ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
+                // SetFan lines go to thinkpad_plugin.log only, never to FanControl's logger: that one
+                // does a synchronous Dispatcher.Invoke per line, and this runs on FanControl's timer
+                // thread under its clock lock, which deadlocks when the UI thread wants that lock
+                // (e.g. while closing).
+                ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}");
 
                 ApplyLevel(fanLevel, cpu, gpu);
 
                 if (EcReadByte(EC_FAN_CTRL, out byte rb))
                 {
-                    Snapshot.FanCtrl = rb;
-                    ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}", _logger);
+                    _lastFanCtrl = rb;
+                    ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}");
                 }
             }
             catch (Exception ex)
             {
-                ThinkPadLogger.Log($"SetFan error: {ex.Message}", _logger);
+                ThinkPadLogger.Log($"SetFan error: {ex.Message}");
             }
             finally { if (locked) _ecMutex.ReleaseMutex(); }
         }
@@ -818,8 +837,7 @@ namespace FanControl.ThinkPad
             try
             {
                 // Holding the mutex waits out any in-flight poll/write on another thread.
-                try { locked = _ecMutex.WaitOne(1000); }
-                catch (AbandonedMutexException) { locked = true; } // owner died; the mutex is ours
+                locked = LockEc(1000);
 
                 // Hand both fans back to the BIOS before the driver handle goes away. Done even
                 // without the mutex: a collision with its holder can garble one transaction, but
