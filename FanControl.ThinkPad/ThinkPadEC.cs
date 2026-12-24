@@ -53,7 +53,6 @@ namespace FanControl.ThinkPad
 
     public class ThinkPadSnapshot
     {
-        public byte FanCtrl { get; set; } = 0x80;
         public int Fan1Rpm { get; set; }
         public int Fan2Rpm { get; set; }
         public byte[] Temps { get; set; } = new byte[256];
@@ -76,6 +75,7 @@ namespace FanControl.ThinkPad
         // EC status flags
         private const byte EC_FLAG_OBF = 0x01;
         private const byte EC_FLAG_IBF = 0x02;
+        private const byte EC_FLAG_CMD = 0x08;
 
         // EC commands
         private const byte EC_CMD_READ  = 0x80;
@@ -92,6 +92,52 @@ namespace FanControl.ThinkPad
         public const byte FAN_SELECT_CPU  = 0x00;
         public const byte FAN_SELECT_GPU  = 0x01;
         public const byte FAN_AUTO        = 0x80;
+
+        /// <summary>Maximum time to wait for an EC status flag before a transaction is abandoned.</summary>
+        private const int EC_TIMEOUT_MS = 100;
+
+        /// <summary>
+        /// How long a read waits for OBF before taking the latched data byte (see <see cref="WaitReadData"/>).
+        /// The EC answered within 5 ms on every wait measured on a ThinkPad with the shared ACPI EC.
+        /// </summary>
+        private const int EC_OBF_TIMEOUT_MS = 2;
+
+        /// <summary>Attempts per EC read; an attempt fails when another EC client interrupts it.</summary>
+        private const int EC_READ_ATTEMPTS = 3;
+
+        /// <summary>Marks a fan level as unknown so the next <see cref="SetFanControl"/> call writes it.</summary>
+        private const byte LEVEL_UNKNOWN = 0xFF;
+
+        /// <summary>
+        /// Fan 2 RPM is refreshed only every Nth poll because reading it needs two selector writes (0x31).
+        /// Single-fan models still do these writes; detecting them would avoid that.
+        /// </summary>
+        private const int FAN2_POLL_INTERVAL = 5;
+
+        /// <summary>EC temperature registers: polled by RefreshSnapshot() and registered as sensors by ThinkPadPlugin.Load().</summary>
+        public static readonly (byte Offset, string Id, string Name)[] TEMP_SENSORS =
+        {
+            (0x78, "ThinkPad/Temp/CPU", "ThinkPad CPU Temp"),
+            (0x79, "ThinkPad/Temp/APS", "ThinkPad APS Temp"),
+            (0x7A, "ThinkPad/Temp/CRD", "ThinkPad CRD Temp"),
+            (0x7B, "ThinkPad/Temp/GPU", "ThinkPad GPU Temp"),
+            (0x7C, "ThinkPad/Temp/BAT", "ThinkPad Battery Temp"),
+            (0xC0, "ThinkPad/Temp/BUS", "ThinkPad BUS Temp"),
+            (0xC1, "ThinkPad/Temp/PCI", "ThinkPad PCI Temp"),
+            (0xC2, "ThinkPad/Temp/PWR", "ThinkPad Power Temp"),
+        };
+
+        /// <summary>Last level successfully written per physical fan (index 0 = CPU, 1 = GPU).</summary>
+        private readonly byte[] _fanLevel = { LEVEL_UNKNOWN, LEVEL_UNKNOWN };
+
+        /// <summary>
+        /// Last value read from 0x2F, by the poll or after a level write. Only used by
+        /// <see cref="SetFanControl"/> to notice that the firmware replaced our levels.
+        /// </summary>
+        private byte _lastFanCtrl = FAN_AUTO;
+
+        /// <summary>Number of snapshot refreshes, used to schedule the fan 2 RPM read.</summary>
+        private int _pollCount;
 
         // Active port pair (detected at init)
         private ushort _ctrlPort = EC_TYPE1_CTRL;
@@ -530,16 +576,14 @@ namespace FanControl.ThinkPad
             return false;
         }
 
-        private bool WaitEc(byte flags, bool desiredState = false, int timeoutMs = 1000)
+        /// <summary>
+        /// Waits until all <paramref name="flags"/> are clear in the EC status register. The EC normally
+        /// answers within microseconds, so this spins (SpinWait backs off to yielding by itself) and
+        /// gives up after EC_TIMEOUT_MS.
+        /// </summary>
+        private bool WaitEcClear(byte flags)
         {
-            for (int t = 0; t < timeoutMs; t += 10)
-            {
-                byte status = ReadPort(_ctrlPort);
-                bool flagState = (status & flags) != 0;
-                if (flagState == desiredState) return true;
-                Thread.Sleep(10);
-            }
-            return false;
+            return SpinWait.SpinUntil(() => (ReadPort(_ctrlPort) & flags) == 0, EC_TIMEOUT_MS);
         }
 
         public bool EcReadByte(byte offset, out byte value)
@@ -547,32 +591,88 @@ namespace FanControl.ThinkPad
             value = 0;
             if (_readPortFunc == null) return false;
 
-            if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
+            for (int attempt = 0; attempt < EC_READ_ATTEMPTS; attempt++)
+            {
+                if (TryEcReadByte(offset, out value)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>One ACPI EC read transaction (RD_EC); fails if another EC client interrupted it.</summary>
+        private bool TryEcReadByte(byte offset, out byte value)
+        {
+            value = 0;
+            if (!WaitEcClear(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
             WritePort(_ctrlPort, EC_CMD_READ);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, offset);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitReadData()) return false;
             value = ReadPort(_dataPort);
             return true;
+        }
+
+        /// <summary>
+        /// Waits, after the address byte of a read was written, until the requested byte can be taken
+        /// from the data port. Per ACPI spec that is when the EC sets OBF. On the shared ACPI EC
+        /// (0x62/0x66) another client, presumably Windows' EC driver whose GPE fires on OBF, can drain
+        /// OBF before it is seen here; the byte then stays latched in the data port. The latch is only
+        /// trusted if no other client wrote a command (CMD set) at any point after our address byte,
+        /// so this spins without sleeping to not miss one.
+        /// </summary>
+        private bool WaitReadData()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long idleSinceMs = -1;
+            while (true)
+            {
+                byte status = ReadPort(_ctrlPort);
+                if ((status & EC_FLAG_OBF) != 0) return true;
+                if ((status & EC_FLAG_CMD) != 0) return false;
+
+                long now = sw.ElapsedMilliseconds;
+                if ((status & EC_FLAG_IBF) != 0)
+                {
+                    if (now >= EC_TIMEOUT_MS) return false; // EC still busy with our address byte
+                }
+                else if (idleSinceMs < 0)
+                {
+                    idleSinceMs = now;
+                }
+                else if (now - idleSinceMs >= EC_OBF_TIMEOUT_MS)
+                {
+                    return true;
+                }
+                Thread.Sleep(0);
+            }
         }
 
         public bool EcWriteByte(byte offset, byte data)
         {
             if (_writePortFunc == null) return false;
 
-            if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
             WritePort(_ctrlPort, EC_CMD_WRITE);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, offset);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, data);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             return true;
         }
 
         // ================================================================
         //  HIGH-LEVEL: Refresh Snapshot & Control
         // ================================================================
+
+        /// <summary>
+        /// Acquires _ecMutex. An abandoned mutex (its owner died) is acquired as well and must be
+        /// released like any other; treating it as a failure would leave this thread owning it forever.
+        /// </summary>
+        private bool LockEc(int timeoutMs)
+        {
+            try { return _ecMutex.WaitOne(timeoutMs); }
+            catch (AbandonedMutexException) { return true; }
+        }
 
         public bool RefreshSnapshot()
         {
@@ -585,51 +685,28 @@ namespace FanControl.ThinkPad
             bool locked = false;
             try
             {
-                locked = _ecMutex.WaitOne(200);
-                if (!locked) return false;
+                locked = LockEc(200);
+                if (!locked || IsMockMode) return false; // IsMockMode: Dispose() ran while we waited
 
-                // Read Fan Control Register
-                if (EcReadByte(EC_FAN_CTRL, out byte fc))
-                    Snapshot.FanCtrl = fc;
+                // Monitoring is read-only in steady state. Any failed transaction aborts the poll
+                // instead of continuing to hammer a busy EC.
+                if (!EcReadByte(EC_FAN_CTRL, out byte fc)) return false;
+                _lastFanCtrl = fc;
 
-                // Fan 1 RPM (CPU)
-                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                Thread.Sleep(5);
-                if (EcReadByte(EC_FAN_RPM_LO, out byte lo1) && EcReadByte(EC_FAN_RPM_HI, out byte hi1))
+                if (!SelectFan(FAN_SELECT_CPU) || !ReadFanRpm(out int rpm1)) return false;
+                Snapshot.Fan1Rpm = rpm1;
+
+                foreach (var sensor in TEMP_SENSORS)
                 {
-                    int rpm = (hi1 << 8) | lo1;
-                    if (rpm == 0 || rpm > 0x1FFF)
-                    {
-                        int rpmRev = (lo1 << 8) | hi1;
-                        if (rpmRev > 0 && rpmRev <= 0x1FFF) rpm = rpmRev;
-                    }
-                    Snapshot.Fan1Rpm = (rpm > 0 && rpm <= 0x1FFF) ? rpm : 0;
+                    if (!EcReadByte(sensor.Offset, out byte t)) return false;
+                    Snapshot.Temps[sensor.Offset] = t;
                 }
 
-                // Fan 2 RPM (GPU)
-                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
-                Thread.Sleep(5);
-                if (EcReadByte(EC_FAN_RPM_LO, out byte lo2) && EcReadByte(EC_FAN_RPM_HI, out byte hi2))
+                if (_pollCount++ % FAN2_POLL_INTERVAL == 0 && SelectFan(FAN_SELECT_GPU))
                 {
-                    int rpm = (hi2 << 8) | lo2;
-                    if (rpm == 0 || rpm > 0x1FFF)
-                    {
-                        int rpmRev = (lo2 << 8) | hi2;
-                        if (rpmRev > 0 && rpmRev <= 0x1FFF) rpm = rpmRev;
-                    }
-                    Snapshot.Fan2Rpm = (rpm > 0 && rpm <= 0x1FFF) ? rpm : 0;
+                    if (ReadFanRpm(out int rpm2)) Snapshot.Fan2Rpm = rpm2;
+                    SelectFan(FAN_SELECT_CPU);
                 }
-
-                // Reset fan switch to CPU
-                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-
-                // Temperatures 0x78..0x7F
-                for (byte off = 0x78; off <= 0x7F; off++)
-                    if (EcReadByte(off, out byte t)) Snapshot.Temps[off] = t;
-
-                // Temperatures 0xC0..0xC3
-                for (byte off = 0xC0; off <= 0xC3; off++)
-                    if (EcReadByte(off, out byte t)) Snapshot.Temps[off] = t;
 
                 Snapshot.IsValid = true;
                 return true;
@@ -638,62 +715,110 @@ namespace FanControl.ThinkPad
             finally { if (locked) _ecMutex.ReleaseMutex(); }
         }
 
+        /// <summary>Reads the RPM of the currently selected fan from 0x84/0x85.</summary>
+        private bool ReadFanRpm(out int rpm)
+        {
+            rpm = 0;
+            if (!EcReadByte(EC_FAN_RPM_LO, out byte lo) || !EcReadByte(EC_FAN_RPM_HI, out byte hi)) return false;
+
+            int value = (hi << 8) | lo;
+            if (value == 0 || value > 0x1FFF)
+            {
+                int reversed = (lo << 8) | hi;
+                if (reversed > 0 && reversed <= 0x1FFF) value = reversed;
+            }
+            rpm = (value > 0 && value <= 0x1FFF) ? value : 0;
+            return true;
+        }
+
+        /// <summary>
+        /// Selects a fan by writing exactly 0x00 or 0x01 to 0x31; writes only when 0x31 holds another value.
+        /// Other bits must not be kept: a ThinkPad was observed with 0x31 = 0x5A, which selects no fan
+        /// and leaves 0xFFFF in the RPM registers.
+        /// </summary>
+        private bool SelectFan(byte fan)
+        {
+            if (!EcReadByte(EC_FAN_SWITCH, out byte current)) return false;
+            if (current == fan) return true;
+            if (!EcWriteByte(EC_FAN_SWITCH, fan)) return false;
+            Thread.Sleep(5);
+            return true;
+        }
+
+        /// <summary>
+        /// Selects <paramref name="fan"/> and writes <paramref name="level"/> to 0x2F. The selector is
+        /// written unconditionally: a wrong read of 0x31 must never send a level to the other fan.
+        /// The EC applies 0x2F to the fan selected when it processes the write, not when it receives it,
+        /// so 0x31 is left untouched for 50 ms afterwards; switching back right away sent fan 2's levels
+        /// to fan 1 on a ThinkPad P16v Gen 1.
+        /// </summary>
+        private bool WriteFanLevel(byte fan, byte level)
+        {
+            if (!EcWriteByte(EC_FAN_SWITCH, fan)) return false;
+            Thread.Sleep(50);
+            bool written = EcWriteByte(EC_FAN_CTRL, level);
+            Thread.Sleep(50);
+            return written;
+        }
+
+        /// <summary>
+        /// Writes the fan level synchronously. FanControl calls Set() on every tick, so the EC is
+        /// only written when the level differs from the last successful write, or when the polled 0x2F
+        /// holds none of the levels written, so a firmware reset (e.g. after resume) is re-applied.
+        /// </summary>
         public void SetFanControl(byte fanLevel, byte fanIndex = 0)
         {
-            if (IsMockMode)
+            if (IsMockMode) return;
+
+            bool cpu = fanIndex != 2; // master (0) or fan 1
+            bool gpu = fanIndex != 1; // master (0) or fan 2
+
+            bool locked = false;
+            try
             {
-                Snapshot.FanCtrl = fanLevel;
-                return;
+                locked = LockEc(1000);
+                if (!locked || IsMockMode) return;
+
+                // 0x2F reads back the last level written to either fan, so it only tells whether the
+                // firmware replaced our levels (e.g. 0x80 after resume), not which fan holds which level.
+                // Known hole: a reset goes unnoticed while one fan was itself set to the value the
+                // firmware resets to. E.g. fan 2 handed back with 0x80 and fan 1 on a manual level:
+                // after a firmware reset 0x2F reads 0x80, which matches fan 2, so fan 1's level is
+                // not re-applied until it changes.
+                bool ecHoldsOurLevel = _lastFanCtrl == _fanLevel[0] || _lastFanCtrl == _fanLevel[1];
+                bool cpuDone = !cpu || (_fanLevel[0] == fanLevel && ecHoldsOurLevel);
+                bool gpuDone = !gpu || (_fanLevel[1] == fanLevel && ecHoldsOurLevel);
+                if (cpuDone && gpuDone) return;
+
+                // SetFan lines go to thinkpad_plugin.log only, never to FanControl's logger: that one
+                // does a synchronous Dispatcher.Invoke per line, and this runs on FanControl's timer
+                // thread under its clock lock, which deadlocks when the UI thread wants that lock
+                // (e.g. while closing).
+                ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}");
+
+                ApplyLevel(fanLevel, cpu, gpu);
+
+                if (EcReadByte(EC_FAN_CTRL, out byte rb))
+                {
+                    _lastFanCtrl = rb;
+                    ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}");
+                }
             }
-
-            System.Threading.Tasks.Task.Run(() =>
+            catch (Exception ex)
             {
-                bool locked = false;
-                try
-                {
-                    locked = _ecMutex.WaitOne(1000);
-                    if (!locked) return;
+                ThinkPadLogger.Log($"SetFan error: {ex.Message}");
+            }
+            finally { if (locked) _ecMutex.ReleaseMutex(); }
+        }
 
-                    ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
-
-                    if (fanIndex == 2) // GPU only
-                    {
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                    }
-                    else if (fanIndex == 1) // CPU only
-                    {
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                    }
-                    else // Master (both fans)
-                    {
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                    }
-
-                    Snapshot.FanCtrl = fanLevel;
-
-                    if (EcReadByte(EC_FAN_CTRL, out byte rb))
-                        ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}", _logger);
-                }
-                catch (Exception ex)
-                {
-                    ThinkPadLogger.Log($"SetFan error: {ex.Message}", _logger);
-                }
-                finally { if (locked) _ecMutex.ReleaseMutex(); }
-            });
+        /// <summary>
+        /// Writes <paramref name="level"/> to the chosen fans; the caller holds _ecMutex.
+        /// A failed write leaves the level unknown so the next SetFanControl() retries it.
+        /// </summary>
+        private void ApplyLevel(byte level, bool cpu, bool gpu)
+        {
+            if (cpu) _fanLevel[0] = WriteFanLevel(FAN_SELECT_CPU, level) ? level : LEVEL_UNKNOWN;
+            if (gpu) _fanLevel[1] = WriteFanLevel(FAN_SELECT_GPU, level) ? level : LEVEL_UNKNOWN;
         }
 
         private static bool CheckIsAdmin()
@@ -708,10 +833,27 @@ namespace FanControl.ThinkPad
 
         public void Dispose()
         {
-            try { if (IsDriverAvailable) SetFanControl(FAN_AUTO); } catch { }
-            _pawnIoDisposable?.Dispose();
-            _pawnIoDisposable = null;
-            _ecMutex?.Dispose();
+            bool locked = false;
+            try
+            {
+                // Holding the mutex waits out any in-flight poll/write on another thread.
+                locked = LockEc(1000);
+
+                // Hand both fans back to the BIOS before the driver handle goes away. Done even
+                // without the mutex: a collision with its holder can garble one transaction, but
+                // skipping the restore could leave a fan switched off with nothing controlling it.
+                if (IsDriverAvailable) ApplyLevel(FAN_AUTO, cpu: true, gpu: true);
+
+                _driverType = PortDriverType.None; // later calls see IsMockMode and skip the EC
+                _pawnIoDisposable?.Dispose();
+                _pawnIoDisposable = null;
+            }
+            catch { }
+            finally { if (locked) _ecMutex.ReleaseMutex(); }
+
+            // _ecMutex is deliberately not disposed: a sensor or control call racing Close() may
+            // still be waiting on it, and ReleaseMutex() on a disposed handle is what crashed in #1.
+            // The finalizer closes the handle.
         }
     }
 }

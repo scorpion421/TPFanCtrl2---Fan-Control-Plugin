@@ -67,19 +67,7 @@ namespace FanControl.ThinkPad
             _ec.RefreshSnapshot();
 
             // Temperature sensors
-            var tempOffsets = new (byte off, string id, string name)[]
-            {
-                (0x78, "ThinkPad/Temp/CPU", "ThinkPad CPU Temp"),
-                (0x79, "ThinkPad/Temp/APS", "ThinkPad APS Temp"),
-                (0x7A, "ThinkPad/Temp/CRD", "ThinkPad CRD Temp"),
-                (0x7B, "ThinkPad/Temp/GPU", "ThinkPad GPU Temp"),
-                (0x7C, "ThinkPad/Temp/BAT", "ThinkPad Battery Temp"),
-                (0xC0, "ThinkPad/Temp/BUS", "ThinkPad BUS Temp"),
-                (0xC1, "ThinkPad/Temp/PCI", "ThinkPad PCI Temp"),
-                (0xC2, "ThinkPad/Temp/PWR", "ThinkPad Power Temp"),
-            };
-
-            foreach (var (off, id, name) in tempOffsets)
+            foreach (var (off, id, name) in ThinkPadEC.TEMP_SENSORS)
             {
                 var s = new ThinkPadTempSensor(_ec, id, name, off);
                 container.TempSensors.Add(s);
