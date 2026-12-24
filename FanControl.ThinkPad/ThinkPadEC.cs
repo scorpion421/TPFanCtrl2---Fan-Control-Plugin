@@ -115,8 +115,18 @@ namespace FanControl.ThinkPad
         /// </summary>
         private const int FAN2_POLL_INTERVAL = 5;
 
-        /// <summary>EC temperature registers polled; must match the sensors registered in ThinkPadPlugin.Load().</summary>
-        private static readonly byte[] TEMP_OFFSETS = { 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0xC0, 0xC1, 0xC2 };
+        /// <summary>EC temperature registers: polled by RefreshSnapshot() and registered as sensors by ThinkPadPlugin.Load().</summary>
+        public static readonly (byte Offset, string Id, string Name)[] TEMP_SENSORS =
+        {
+            (0x78, "ThinkPad/Temp/CPU", "ThinkPad CPU Temp"),
+            (0x79, "ThinkPad/Temp/APS", "ThinkPad APS Temp"),
+            (0x7A, "ThinkPad/Temp/CRD", "ThinkPad CRD Temp"),
+            (0x7B, "ThinkPad/Temp/GPU", "ThinkPad GPU Temp"),
+            (0x7C, "ThinkPad/Temp/BAT", "ThinkPad Battery Temp"),
+            (0xC0, "ThinkPad/Temp/BUS", "ThinkPad BUS Temp"),
+            (0xC1, "ThinkPad/Temp/PCI", "ThinkPad PCI Temp"),
+            (0xC2, "ThinkPad/Temp/PWR", "ThinkPad Power Temp"),
+        };
 
         /// <summary>Last level successfully written per physical fan (index 0 = CPU, 1 = GPU).</summary>
         private readonly byte[] _fanLevel = { LEVEL_UNKNOWN, LEVEL_UNKNOWN };
@@ -561,18 +571,14 @@ namespace FanControl.ThinkPad
             return false;
         }
 
-        private bool WaitEc(byte flags, bool desiredState = false)
+        /// <summary>
+        /// Waits until all <paramref name="flags"/> are clear in the EC status register. The EC normally
+        /// answers within microseconds, so this spins (SpinWait backs off to yielding by itself) and
+        /// gives up after EC_TIMEOUT_MS.
+        /// </summary>
+        private bool WaitEcClear(byte flags)
         {
-            // The EC normally answers within microseconds: poll without sleeping for the first
-            // millisecond, then back off. Give up after EC_TIMEOUT_MS instead of blocking for a second.
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (true)
-            {
-                bool flagState = (ReadPort(_ctrlPort) & flags) != 0;
-                if (flagState == desiredState) return true;
-                if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
-                Thread.Sleep(sw.ElapsedMilliseconds < 1 ? 0 : 1);
-            }
+            return SpinWait.SpinUntil(() => (ReadPort(_ctrlPort) & flags) == 0, EC_TIMEOUT_MS);
         }
 
         public bool EcReadByte(byte offset, out byte value)
@@ -591,9 +597,9 @@ namespace FanControl.ThinkPad
         private bool TryEcReadByte(byte offset, out byte value)
         {
             value = 0;
-            if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
             WritePort(_ctrlPort, EC_CMD_READ);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, offset);
             if (!WaitReadData()) return false;
             value = ReadPort(_dataPort);
@@ -639,13 +645,13 @@ namespace FanControl.ThinkPad
         {
             if (_writePortFunc == null) return false;
 
-            if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
             WritePort(_ctrlPort, EC_CMD_WRITE);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, offset);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, data);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
+            if (!WaitEcClear(EC_FLAG_IBF)) return false;
             return true;
         }
 
@@ -675,10 +681,10 @@ namespace FanControl.ThinkPad
                 if (!SelectFan(FAN_SELECT_CPU) || !ReadFanRpm(out int rpm1)) return false;
                 Snapshot.Fan1Rpm = rpm1;
 
-                foreach (byte off in TEMP_OFFSETS)
+                foreach (var sensor in TEMP_SENSORS)
                 {
-                    if (!EcReadByte(off, out byte t)) return false;
-                    Snapshot.Temps[off] = t;
+                    if (!EcReadByte(sensor.Offset, out byte t)) return false;
+                    Snapshot.Temps[sensor.Offset] = t;
                 }
 
                 if (_pollCount++ % FAN2_POLL_INTERVAL == 0 && SelectFan(FAN_SELECT_GPU))
@@ -745,7 +751,7 @@ namespace FanControl.ThinkPad
         /// only written when the level differs from the last successful write, or when the polled 0x2F
         /// holds none of the levels written, so a firmware reset (e.g. after resume) is re-applied.
         /// </summary>
-        public void SetFanControl(byte fanLevel, byte fanIndex = 0, bool force = false)
+        public void SetFanControl(byte fanLevel, byte fanIndex = 0)
         {
             if (IsMockMode)
             {
@@ -767,15 +773,13 @@ namespace FanControl.ThinkPad
                 bool ecHoldsOurLevel = Snapshot.FanCtrl == _fanLevel[0] || Snapshot.FanCtrl == _fanLevel[1];
                 bool cpuDone = !cpu || (_fanLevel[0] == fanLevel && ecHoldsOurLevel);
                 bool gpuDone = !gpu || (_fanLevel[1] == fanLevel && ecHoldsOurLevel);
-                if (!force && cpuDone && gpuDone) return;
+                if (cpuDone && gpuDone) return;
 
                 ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
 
-                // A failed write leaves the level unknown so the next Set() retries it
-                if (cpu) _fanLevel[0] = WriteFanLevel(FAN_SELECT_CPU, fanLevel) ? fanLevel : LEVEL_UNKNOWN;
-                if (gpu) _fanLevel[1] = WriteFanLevel(FAN_SELECT_GPU, fanLevel) ? fanLevel : LEVEL_UNKNOWN;
+                ApplyLevel(fanLevel, cpu, gpu);
 
-                if (SelectFan(FAN_SELECT_CPU) && EcReadByte(EC_FAN_CTRL, out byte rb))
+                if (EcReadByte(EC_FAN_CTRL, out byte rb))
                 {
                     Snapshot.FanCtrl = rb;
                     ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}", _logger);
@@ -786,6 +790,16 @@ namespace FanControl.ThinkPad
                 ThinkPadLogger.Log($"SetFan error: {ex.Message}", _logger);
             }
             finally { if (locked) _ecMutex.ReleaseMutex(); }
+        }
+
+        /// <summary>
+        /// Writes <paramref name="level"/> to the chosen fans; the caller holds _ecMutex.
+        /// A failed write leaves the level unknown so the next SetFanControl() retries it.
+        /// </summary>
+        private void ApplyLevel(byte level, bool cpu, bool gpu)
+        {
+            if (cpu) _fanLevel[0] = WriteFanLevel(FAN_SELECT_CPU, level) ? level : LEVEL_UNKNOWN;
+            if (gpu) _fanLevel[1] = WriteFanLevel(FAN_SELECT_GPU, level) ? level : LEVEL_UNKNOWN;
         }
 
         private static bool CheckIsAdmin()
@@ -804,10 +818,13 @@ namespace FanControl.ThinkPad
             try
             {
                 // Holding the mutex waits out any in-flight poll/write on another thread.
-                locked = _ecMutex.WaitOne(1000);
+                try { locked = _ecMutex.WaitOne(1000); }
+                catch (AbandonedMutexException) { locked = true; } // owner died; the mutex is ours
 
-                // Hand both fans back to the BIOS before the driver handle goes away
-                if (IsDriverAvailable) SetFanControl(FAN_AUTO, 0, force: true);
+                // Hand both fans back to the BIOS before the driver handle goes away. Done even
+                // without the mutex: a collision with its holder can garble one transaction, but
+                // skipping the restore could leave a fan switched off with nothing controlling it.
+                if (IsDriverAvailable) ApplyLevel(FAN_AUTO, cpu: true, gpu: true);
 
                 _driverType = PortDriverType.None; // later calls see IsMockMode and skip the EC
                 _pawnIoDisposable?.Dispose();
