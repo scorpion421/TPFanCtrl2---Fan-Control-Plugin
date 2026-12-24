@@ -724,10 +724,13 @@ namespace FanControl.ThinkPad
             return true;
         }
 
-        /// <summary>Selects <paramref name="fan"/> and writes <paramref name="level"/> to 0x2F.</summary>
+        /// <summary>
+        /// Selects <paramref name="fan"/> and writes <paramref name="level"/> to 0x2F. The selector is
+        /// written unconditionally: a wrong read of 0x31 must never send a level to the other fan.
+        /// </summary>
         private bool WriteFanLevel(byte fan, byte level)
         {
-            if (!SelectFan(fan)) return false;
+            if (!EcWriteByte(EC_FAN_SWITCH, fan)) return false;
             Thread.Sleep(50);
             return EcWriteByte(EC_FAN_CTRL, level);
         }
