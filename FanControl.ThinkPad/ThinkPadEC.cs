@@ -76,6 +76,7 @@ namespace FanControl.ThinkPad
         // EC status flags
         private const byte EC_FLAG_OBF = 0x01;
         private const byte EC_FLAG_IBF = 0x02;
+        private const byte EC_FLAG_CMD = 0x08;
 
         // EC commands
         private const byte EC_CMD_READ  = 0x80;
@@ -95,6 +96,15 @@ namespace FanControl.ThinkPad
 
         /// <summary>Maximum time to wait for an EC status flag before a transaction is abandoned.</summary>
         private const int EC_TIMEOUT_MS = 100;
+
+        /// <summary>
+        /// How long a read waits for OBF before taking the latched data byte (see <see cref="WaitReadData"/>).
+        /// The EC answered within 5 ms on every wait measured on a ThinkPad with the shared ACPI EC.
+        /// </summary>
+        private const int EC_OBF_TIMEOUT_MS = 2;
+
+        /// <summary>Attempts per EC read; an attempt fails when another EC client interrupts it.</summary>
+        private const int EC_READ_ATTEMPTS = 3;
 
         /// <summary>Marks a fan level as unknown so the next <see cref="SetFanControl"/> call writes it.</summary>
         private const byte LEVEL_UNKNOWN = 0xFF;
@@ -570,15 +580,59 @@ namespace FanControl.ThinkPad
             value = 0;
             if (_readPortFunc == null) return false;
 
+            for (int attempt = 0; attempt < EC_READ_ATTEMPTS; attempt++)
+            {
+                if (TryEcReadByte(offset, out value)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>One ACPI EC read transaction (RD_EC); fails if another EC client interrupted it.</summary>
+        private bool TryEcReadByte(byte offset, out byte value)
+        {
+            value = 0;
             if (!WaitEc(EC_FLAG_IBF | EC_FLAG_OBF)) return false;
             WritePort(_ctrlPort, EC_CMD_READ);
             if (!WaitEc(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, offset);
-            if (!WaitEc(EC_FLAG_IBF)) return false;
-            // ACPI spec: the data byte is only valid once the EC sets OBF
-            if (!WaitEc(EC_FLAG_OBF, true)) return false;
+            if (!WaitReadData()) return false;
             value = ReadPort(_dataPort);
             return true;
+        }
+
+        /// <summary>
+        /// Waits, after the address byte of a read was written, until the requested byte can be taken
+        /// from the data port. Per ACPI spec that is when the EC sets OBF. On the shared ACPI EC
+        /// (0x62/0x66) another client, presumably Windows' EC driver whose GPE fires on OBF, can drain
+        /// OBF before it is seen here; the byte then stays latched in the data port. The latch is only
+        /// trusted if no other client wrote a command (CMD set) at any point after our address byte,
+        /// so this spins without sleeping to not miss one.
+        /// </summary>
+        private bool WaitReadData()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long idleSinceMs = -1;
+            while (true)
+            {
+                byte status = ReadPort(_ctrlPort);
+                if ((status & EC_FLAG_OBF) != 0) return true;
+                if ((status & EC_FLAG_CMD) != 0) return false;
+
+                long now = sw.ElapsedMilliseconds;
+                if ((status & EC_FLAG_IBF) != 0)
+                {
+                    if (now >= EC_TIMEOUT_MS) return false; // EC still busy with our address byte
+                }
+                else if (idleSinceMs < 0)
+                {
+                    idleSinceMs = now;
+                }
+                else if (now - idleSinceMs >= EC_OBF_TIMEOUT_MS)
+                {
+                    return true;
+                }
+                Thread.Sleep(0);
+            }
         }
 
         public bool EcWriteByte(byte offset, byte data)
