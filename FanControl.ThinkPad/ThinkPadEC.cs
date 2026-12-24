@@ -711,15 +711,15 @@ namespace FanControl.ThinkPad
         }
 
         /// <summary>
-        /// Selects a fan via bit 0 of 0x31 (read-modify-write, other bits are preserved).
-        /// Writes only when the selection actually changes.
+        /// Selects a fan by writing exactly 0x00 or 0x01 to 0x31; writes only when 0x31 holds another value.
+        /// Other bits must not be kept: a ThinkPad was observed with 0x31 = 0x5A, which selects no fan
+        /// and leaves 0xFFFF in the RPM registers.
         /// </summary>
         private bool SelectFan(byte fan)
         {
             if (!EcReadByte(EC_FAN_SWITCH, out byte current)) return false;
-            byte wanted = (byte)((current & 0xFE) | fan);
-            if (wanted == current) return true;
-            if (!EcWriteByte(EC_FAN_SWITCH, wanted)) return false;
+            if (current == fan) return true;
+            if (!EcWriteByte(EC_FAN_SWITCH, fan)) return false;
             Thread.Sleep(5);
             return true;
         }
