@@ -111,7 +111,7 @@ namespace FanControl.ThinkPad
 
         /// <summary>
         /// Fan 2 RPM is refreshed only every Nth poll because reading it needs two selector writes (0x31).
-        /// ponytail: fixed interval; detect single-fan models if even these writes turn out to matter.
+        /// Single-fan models still do these writes; detecting them would avoid that.
         /// </summary>
         private const int FAN2_POLL_INTERVAL = 5;
 
