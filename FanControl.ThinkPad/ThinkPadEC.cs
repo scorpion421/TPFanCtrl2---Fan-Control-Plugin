@@ -727,12 +727,17 @@ namespace FanControl.ThinkPad
         /// <summary>
         /// Selects <paramref name="fan"/> and writes <paramref name="level"/> to 0x2F. The selector is
         /// written unconditionally: a wrong read of 0x31 must never send a level to the other fan.
+        /// The EC applies 0x2F to the fan selected when it processes the write, not when it receives it,
+        /// so 0x31 is left untouched for 50 ms afterwards; switching back right away sent fan 2's levels
+        /// to fan 1 on a ThinkPad P16v Gen 1.
         /// </summary>
         private bool WriteFanLevel(byte fan, byte level)
         {
             if (!EcWriteByte(EC_FAN_SWITCH, fan)) return false;
             Thread.Sleep(50);
-            return EcWriteByte(EC_FAN_CTRL, level);
+            bool written = EcWriteByte(EC_FAN_CTRL, level);
+            Thread.Sleep(50);
+            return written;
         }
 
         /// <summary>
