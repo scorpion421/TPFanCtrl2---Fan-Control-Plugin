@@ -93,6 +93,27 @@ namespace FanControl.ThinkPad
         public const byte FAN_SELECT_GPU  = 0x01;
         public const byte FAN_AUTO        = 0x80;
 
+        /// <summary>Maximum time to wait for an EC status flag before a transaction is abandoned.</summary>
+        private const int EC_TIMEOUT_MS = 100;
+
+        /// <summary>Marks a fan level as unknown so the next <see cref="SetFanControl"/> call writes it.</summary>
+        private const byte LEVEL_UNKNOWN = 0xFF;
+
+        /// <summary>
+        /// Fan 2 RPM is refreshed only every Nth poll because reading it needs two selector writes (0x31).
+        /// ponytail: fixed interval; detect single-fan models if even these writes turn out to matter.
+        /// </summary>
+        private const int FAN2_POLL_INTERVAL = 5;
+
+        /// <summary>EC temperature registers polled; must match the sensors registered in ThinkPadPlugin.Load().</summary>
+        private static readonly byte[] TEMP_OFFSETS = { 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0xC0, 0xC1, 0xC2 };
+
+        /// <summary>Last level successfully written per physical fan (index 0 = CPU, 1 = GPU).</summary>
+        private readonly byte[] _fanLevel = { LEVEL_UNKNOWN, LEVEL_UNKNOWN };
+
+        /// <summary>Number of snapshot refreshes, used to schedule the fan 2 RPM read.</summary>
+        private int _pollCount;
+
         // Active port pair (detected at init)
         private ushort _ctrlPort = EC_TYPE1_CTRL;
         private ushort _dataPort = EC_TYPE1_DATA;
@@ -530,16 +551,18 @@ namespace FanControl.ThinkPad
             return false;
         }
 
-        private bool WaitEc(byte flags, bool desiredState = false, int timeoutMs = 1000)
+        private bool WaitEc(byte flags, bool desiredState = false)
         {
-            for (int t = 0; t < timeoutMs; t += 10)
+            // The EC normally answers within microseconds: poll without sleeping for the first
+            // millisecond, then back off. Give up after EC_TIMEOUT_MS instead of blocking for a second.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
             {
-                byte status = ReadPort(_ctrlPort);
-                bool flagState = (status & flags) != 0;
+                bool flagState = (ReadPort(_ctrlPort) & flags) != 0;
                 if (flagState == desiredState) return true;
-                Thread.Sleep(10);
+                if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
+                Thread.Sleep(sw.ElapsedMilliseconds < 1 ? 0 : 1);
             }
-            return false;
         }
 
         public bool EcReadByte(byte offset, out byte value)
@@ -552,6 +575,8 @@ namespace FanControl.ThinkPad
             if (!WaitEc(EC_FLAG_IBF)) return false;
             WritePort(_dataPort, offset);
             if (!WaitEc(EC_FLAG_IBF)) return false;
+            // ACPI spec: the data byte is only valid once the EC sets OBF
+            if (!WaitEc(EC_FLAG_OBF, true)) return false;
             value = ReadPort(_dataPort);
             return true;
         }
@@ -586,50 +611,27 @@ namespace FanControl.ThinkPad
             try
             {
                 locked = _ecMutex.WaitOne(200);
-                if (!locked) return false;
+                if (!locked || IsMockMode) return false; // IsMockMode: Dispose() ran while we waited
 
-                // Read Fan Control Register
-                if (EcReadByte(EC_FAN_CTRL, out byte fc))
-                    Snapshot.FanCtrl = fc;
+                // Monitoring is read-only in steady state. Any failed transaction aborts the poll
+                // instead of continuing to hammer a busy EC.
+                if (!EcReadByte(EC_FAN_CTRL, out byte fc)) return false;
+                Snapshot.FanCtrl = fc;
 
-                // Fan 1 RPM (CPU)
-                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                Thread.Sleep(5);
-                if (EcReadByte(EC_FAN_RPM_LO, out byte lo1) && EcReadByte(EC_FAN_RPM_HI, out byte hi1))
+                if (!SelectFan(FAN_SELECT_CPU) || !ReadFanRpm(out int rpm1)) return false;
+                Snapshot.Fan1Rpm = rpm1;
+
+                foreach (byte off in TEMP_OFFSETS)
                 {
-                    int rpm = (hi1 << 8) | lo1;
-                    if (rpm == 0 || rpm > 0x1FFF)
-                    {
-                        int rpmRev = (lo1 << 8) | hi1;
-                        if (rpmRev > 0 && rpmRev <= 0x1FFF) rpm = rpmRev;
-                    }
-                    Snapshot.Fan1Rpm = (rpm > 0 && rpm <= 0x1FFF) ? rpm : 0;
+                    if (!EcReadByte(off, out byte t)) return false;
+                    Snapshot.Temps[off] = t;
                 }
 
-                // Fan 2 RPM (GPU)
-                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
-                Thread.Sleep(5);
-                if (EcReadByte(EC_FAN_RPM_LO, out byte lo2) && EcReadByte(EC_FAN_RPM_HI, out byte hi2))
+                if (_pollCount++ % FAN2_POLL_INTERVAL == 0 && SelectFan(FAN_SELECT_GPU))
                 {
-                    int rpm = (hi2 << 8) | lo2;
-                    if (rpm == 0 || rpm > 0x1FFF)
-                    {
-                        int rpmRev = (lo2 << 8) | hi2;
-                        if (rpmRev > 0 && rpmRev <= 0x1FFF) rpm = rpmRev;
-                    }
-                    Snapshot.Fan2Rpm = (rpm > 0 && rpm <= 0x1FFF) ? rpm : 0;
+                    if (ReadFanRpm(out int rpm2)) Snapshot.Fan2Rpm = rpm2;
+                    SelectFan(FAN_SELECT_CPU);
                 }
-
-                // Reset fan switch to CPU
-                EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-
-                // Temperatures 0x78..0x7F
-                for (byte off = 0x78; off <= 0x7F; off++)
-                    if (EcReadByte(off, out byte t)) Snapshot.Temps[off] = t;
-
-                // Temperatures 0xC0..0xC3
-                for (byte off = 0xC0; off <= 0xC3; off++)
-                    if (EcReadByte(off, out byte t)) Snapshot.Temps[off] = t;
 
                 Snapshot.IsValid = true;
                 return true;
@@ -638,7 +640,50 @@ namespace FanControl.ThinkPad
             finally { if (locked) _ecMutex.ReleaseMutex(); }
         }
 
-        public void SetFanControl(byte fanLevel, byte fanIndex = 0)
+        /// <summary>Reads the RPM of the currently selected fan from 0x84/0x85.</summary>
+        private bool ReadFanRpm(out int rpm)
+        {
+            rpm = 0;
+            if (!EcReadByte(EC_FAN_RPM_LO, out byte lo) || !EcReadByte(EC_FAN_RPM_HI, out byte hi)) return false;
+
+            int value = (hi << 8) | lo;
+            if (value == 0 || value > 0x1FFF)
+            {
+                int reversed = (lo << 8) | hi;
+                if (reversed > 0 && reversed <= 0x1FFF) value = reversed;
+            }
+            rpm = (value > 0 && value <= 0x1FFF) ? value : 0;
+            return true;
+        }
+
+        /// <summary>
+        /// Selects a fan via bit 0 of 0x31 (read-modify-write, other bits are preserved).
+        /// Writes only when the selection actually changes.
+        /// </summary>
+        private bool SelectFan(byte fan)
+        {
+            if (!EcReadByte(EC_FAN_SWITCH, out byte current)) return false;
+            byte wanted = (byte)((current & 0xFE) | fan);
+            if (wanted == current) return true;
+            if (!EcWriteByte(EC_FAN_SWITCH, wanted)) return false;
+            Thread.Sleep(5);
+            return true;
+        }
+
+        /// <summary>Selects <paramref name="fan"/> and writes <paramref name="level"/> to 0x2F.</summary>
+        private bool WriteFanLevel(byte fan, byte level)
+        {
+            if (!SelectFan(fan)) return false;
+            Thread.Sleep(50);
+            return EcWriteByte(EC_FAN_CTRL, level);
+        }
+
+        /// <summary>
+        /// Writes the fan level synchronously. FanControl calls Set() on every tick, so the EC is
+        /// only written when the level differs from the last successful write (or, for the CPU fan,
+        /// from the polled 0x2F value, so a firmware reset e.g. after resume is re-applied).
+        /// </summary>
+        public void SetFanControl(byte fanLevel, byte fanIndex = 0, bool force = false)
         {
             if (IsMockMode)
             {
@@ -646,54 +691,36 @@ namespace FanControl.ThinkPad
                 return;
             }
 
-            System.Threading.Tasks.Task.Run(() =>
+            bool cpu = fanIndex != 2; // master (0) or fan 1
+            bool gpu = fanIndex != 1; // master (0) or fan 2
+
+            bool locked = false;
+            try
             {
-                bool locked = false;
-                try
+                locked = _ecMutex.WaitOne(1000);
+                if (!locked || IsMockMode) return;
+
+                bool cpuDone = !cpu || (_fanLevel[0] == fanLevel && Snapshot.FanCtrl == fanLevel);
+                bool gpuDone = !gpu || _fanLevel[1] == fanLevel;
+                if (!force && cpuDone && gpuDone) return;
+
+                ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
+
+                // A failed write leaves the level unknown so the next Set() retries it
+                if (cpu) _fanLevel[0] = WriteFanLevel(FAN_SELECT_CPU, fanLevel) ? fanLevel : LEVEL_UNKNOWN;
+                if (gpu) _fanLevel[1] = WriteFanLevel(FAN_SELECT_GPU, fanLevel) ? fanLevel : LEVEL_UNKNOWN;
+
+                if (SelectFan(FAN_SELECT_CPU) && EcReadByte(EC_FAN_CTRL, out byte rb))
                 {
-                    locked = _ecMutex.WaitOne(1000);
-                    if (!locked) return;
-
-                    ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
-
-                    if (fanIndex == 2) // GPU only
-                    {
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                    }
-                    else if (fanIndex == 1) // CPU only
-                    {
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                    }
-                    else // Master (both fans)
-                    {
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_GPU);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_CTRL, fanLevel);
-                        Thread.Sleep(50);
-                        EcWriteByte(EC_FAN_SWITCH, FAN_SELECT_CPU);
-                    }
-
-                    Snapshot.FanCtrl = fanLevel;
-
-                    if (EcReadByte(EC_FAN_CTRL, out byte rb))
-                        ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}", _logger);
+                    Snapshot.FanCtrl = rb;
+                    ThinkPadLogger.Log($"SetFan: verify 0x2F = 0x{rb:X2}", _logger);
                 }
-                catch (Exception ex)
-                {
-                    ThinkPadLogger.Log($"SetFan error: {ex.Message}", _logger);
-                }
-                finally { if (locked) _ecMutex.ReleaseMutex(); }
-            });
+            }
+            catch (Exception ex)
+            {
+                ThinkPadLogger.Log($"SetFan error: {ex.Message}", _logger);
+            }
+            finally { if (locked) _ecMutex.ReleaseMutex(); }
         }
 
         private static bool CheckIsAdmin()
@@ -708,10 +735,25 @@ namespace FanControl.ThinkPad
 
         public void Dispose()
         {
-            try { if (IsDriverAvailable) SetFanControl(FAN_AUTO); } catch { }
-            _pawnIoDisposable?.Dispose();
-            _pawnIoDisposable = null;
-            _ecMutex?.Dispose();
+            bool locked = false;
+            try
+            {
+                // Holding the mutex waits out any in-flight poll/write on another thread.
+                locked = _ecMutex.WaitOne(1000);
+
+                // Hand both fans back to the BIOS before the driver handle goes away
+                if (IsDriverAvailable) SetFanControl(FAN_AUTO, 0, force: true);
+
+                _driverType = PortDriverType.None; // later calls see IsMockMode and skip the EC
+                _pawnIoDisposable?.Dispose();
+                _pawnIoDisposable = null;
+            }
+            catch { }
+            finally { if (locked) _ecMutex.ReleaseMutex(); }
+
+            // _ecMutex is deliberately not disposed: a sensor or control call racing Close() may
+            // still be waiting on it, and ReleaseMutex() on a disposed handle is what crashed in #1.
+            // The finalizer closes the handle.
         }
     }
 }
