@@ -202,7 +202,9 @@ namespace FanControl.ThinkPad
                 var assemblies = GetAvailableAssemblies();
                 foreach (var asm in assemblies)
                 {
-                    var pawnIoType = asm.GetType("LibreHardwareMonitor.PawnIo.PawnIo");
+                    // LHM moved PawnIo into KernelDriver.PawnIo with the HAWK integration (FanControl V290+)
+                    var pawnIoType = asm.GetType("LibreHardwareMonitor.KernelDriver.PawnIo.PawnIo")
+                                  ?? asm.GetType("LibreHardwareMonitor.PawnIo.PawnIo");
                     if (pawnIoType == null) continue;
 
                     var loadM = pawnIoType.GetMethod("LoadModuleFromResource", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
@@ -279,6 +281,7 @@ namespace FanControl.ThinkPad
                     _driverDetails = $"PawnIO + LpcACPIEC in {asm.GetName().Name}";
                     return true;
                 }
+                ThinkPadLogger.Log("[PAWNIO] No usable PawnIo API (type, LoadModuleFromResource, Execute) found in loaded assemblies — unsupported LibreHardwareMonitor version?", _logger);
             }
             catch (Exception ex)
             {
@@ -298,7 +301,9 @@ namespace FanControl.ThinkPad
                 var assemblies = GetAvailableAssemblies();
                 foreach (var asm in assemblies)
                 {
-                    var lpcIoType = asm.GetType("LibreHardwareMonitor.PawnIo.LpcIo");
+                    // LpcIo was renamed to KernelDriver.PawnIo.LpcPort in FanControl V290+
+                    var lpcIoType = asm.GetType("LibreHardwareMonitor.KernelDriver.PawnIo.LpcPort")
+                                 ?? asm.GetType("LibreHardwareMonitor.PawnIo.LpcIo");
                     if (lpcIoType == null) continue;
 
                     object instance = null;
@@ -324,9 +329,10 @@ namespace FanControl.ThinkPad
 
                     _pawnIoDisposable = instance as IDisposable;
                     _driverType = PortDriverType.PawnIoLpcIo;
-                    _driverDetails = $"LibreHardwareMonitor.PawnIo.LpcIo in {asm.GetName().Name}";
+                    _driverDetails = $"{lpcIoType.FullName} in {asm.GetName().Name}";
                     return true;
                 }
+                ThinkPadLogger.Log("[PAWNIO] No usable LpcPort/LpcIo type with ReadPort/WritePort found in loaded assemblies", _logger);
             }
             catch (Exception ex)
             {
