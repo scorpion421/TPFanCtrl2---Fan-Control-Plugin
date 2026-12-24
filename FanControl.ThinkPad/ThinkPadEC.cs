@@ -734,8 +734,8 @@ namespace FanControl.ThinkPad
 
         /// <summary>
         /// Writes the fan level synchronously. FanControl calls Set() on every tick, so the EC is
-        /// only written when the level differs from the last successful write (or, for the CPU fan,
-        /// from the polled 0x2F value, so a firmware reset e.g. after resume is re-applied).
+        /// only written when the level differs from the last successful write, or when the polled 0x2F
+        /// holds none of the levels written, so a firmware reset (e.g. after resume) is re-applied.
         /// </summary>
         public void SetFanControl(byte fanLevel, byte fanIndex = 0, bool force = false)
         {
@@ -754,8 +754,11 @@ namespace FanControl.ThinkPad
                 locked = _ecMutex.WaitOne(1000);
                 if (!locked || IsMockMode) return;
 
-                bool cpuDone = !cpu || (_fanLevel[0] == fanLevel && Snapshot.FanCtrl == fanLevel);
-                bool gpuDone = !gpu || _fanLevel[1] == fanLevel;
+                // 0x2F reads back the last level written to either fan, so it only tells whether the
+                // firmware replaced our levels (e.g. 0x80 after resume), not which fan holds which level.
+                bool ecHoldsOurLevel = Snapshot.FanCtrl == _fanLevel[0] || Snapshot.FanCtrl == _fanLevel[1];
+                bool cpuDone = !cpu || (_fanLevel[0] == fanLevel && ecHoldsOurLevel);
+                bool gpuDone = !gpu || (_fanLevel[1] == fanLevel && ecHoldsOurLevel);
                 if (!force && cpuDone && gpuDone) return;
 
                 ThinkPadLogger.Log($"SetFan: level=0x{fanLevel:X2} fan={fanIndex} driver={_driverType} port=0x{_ctrlPort:X4}", _logger);
